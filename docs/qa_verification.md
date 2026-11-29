@@ -138,7 +138,26 @@ Re-ran the full Bronze range runner (all 10 tables + Bronze DQ gate) for `2026-0
 ---
 
 ## 2. HR Silver (Hnin)
-_In progress._ To record: timesheets 14-day valid count vs ~29,771.
+_In progress._
+
+**`silver_timesheets` (14-day slice, 2026-11-29):** ran the job for each date 2026-01-01..14 on the real Bronze,
+after `silver_employees_scd2`.
+
+| Check | Result |
+| :--- | :--- |
+| Reconciliation | 36,368 Bronze rows = 26,711 Silver + 9,657 quarantine ✅ (no row lost) |
+| Dedup | 3,317 extra copies → quarantine `duplicate_ts_id`; 33,051 distinct `ts_id` kept for validation (= SANITY_CHECKS distinct count) |
+| Valid rows | **26,711** vs SANITY_CHECKS **~29,771** ⚠️ doc. Independent cross-check: distinct `ts_id`s having at least one copy with a project and 0 < hours ≤ 24, counted straight from Bronze = **26,711** ✅. The gap matches the delivered files carrying ~2× the doc's anomalies (§1.2). |
+| Quarantine reasons | `missing_project_id` 3,674 · `non_positive_hours` 1,770 · `hours_exceed_24` 1,906 · `duplicate_ts_id` 3,317 · `post_termination_entry` / `unknown_emp_id` / `unknown_project_id` 0. The first three equal the raw anomaly counts in Bronze (§1.2) exactly, because extra copies keep their own rule reasons too. |
+| Zombies | 0 (no departures in the first 14 days; logic covered by tests, real check in the 200-day backfill) |
+| DQ audit | 9 checks × 14 days = 126 rows. ERROR checks (`row_reconciliation`, `expected_schema`, `not_null_ts_id`, `unique_ts_id`) all PASS. WARN: `quarantine_ratio` every day (~19% invalid > 8%), `duplicate_rate` 13 of 14 days (> 5%). Both reflect the known upstream issues, as intended. `cross_batch_duplicate_ts_id` 0 every day. |
+| Re-run `2026-01-05` on real data | Silver rows, quarantine rows (incl. reasons) and audit row count (126) identical before and after ✅ |
+| Tests | `tests/test_hr_silver_timesheets.py`, 6 passed (spark-master container): exact / near / invalid-vs-valid / both-invalid duplicates, every quarantine rule, zombies on and after the termination day, including when the termination-day snapshot was quarantined by SCD2, audit checks incl. row reconciliation, re-run idempotency, schema, missing SCD2 error |
+| QA review | `lakehouse-qa-reviewer`: no blockers. Fixed: count raw rows from Bronze + ERROR `row_reconciliation`; zombie check uses the employee's earliest termination (not just the version on `work_date`); extra copies keep all their reasons; doc nits. Its claim that the cross-batch evidence was missing is covered by the 200-day dedup-scope table below. |
+
+The tie-breaker keeps the copy with valid hours and a project first, then the **lower** hours (architecture §4). With
+SANITY_CHECKS' "keeping first", a different pick among near-duplicates changes `hours` but not the valid count much;
+our count is fixed by "prefer a usable copy".
 
 **`silver_employees_scd2` (14-day slice, 2026-11-29):** ran the job for each date 2026-01-01..14 on the real Bronze.
 
