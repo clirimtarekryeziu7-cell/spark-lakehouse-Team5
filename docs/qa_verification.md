@@ -71,8 +71,12 @@ tables that differ from the doc; the others match the doc exactly).
 | `employee_surveys` | 760 | 787 | 787 | 6 (Jan 9–14) | 0 | ⚠️ doc |
 
 Bronze DQ gate: 266 `dq_audit_results` rows for the 14 days, **0 not PASS** (incl. weekend `fx_rates`). *Measured before
-the `corrupt_records` check was added; with it the gate emits 27 checks/day (378 for 14 days). `_corrupt_record`
-was 0 in every table, so those checks would all PASS.*
+the `corrupt_records` check was added.*
+
+**Clean load into the real `lakehouse/bronze` (2026-11-29, after the `corrupt_records` check):** same row counts
+as the table above, 0 `_corrupt_record` rows, and **370 Bronze audit rows, all PASS**: `row_count` 140,
+`non_empty_partition` 126, `corrupt_records` 104. That is 26 checks/day for Jan 1–8 and 27/day for Jan 9–14:
+before the first survey wave the `employee_surveys` table doesn't exist yet, so it gets no `corrupt_records` check.
 
 **⚠️ The 3 mismatches are between SANITY_CHECKS and the delivered files, not Bronze.** Bronze equals the landing
 files exactly. The **distinct-key counts match the doc**, but the files carry more duplicate rows:
