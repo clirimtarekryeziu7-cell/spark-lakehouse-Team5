@@ -138,7 +138,44 @@ Re-ran the full Bronze range runner (all 10 tables + Bronze DQ gate) for `2026-0
 ---
 
 ## 2. HR Silver (Hnin)
-_Not started._ To record: cross-day `ts_id` duplicate check result, 14-day valid count vs ~29,771, SCD2 overlap check.
+_In progress._ To record: timesheets 14-day valid count vs ~29,771.
+
+**`silver_employees_scd2` (14-day slice, 2026-11-29):** ran the job for each date 2026-01-01..14 on the real Bronze.
+
+| Check | Result |
+| :--- | :--- |
+| Versions | 1,204 = 1,200 employees + 4 tracked-attribute changes (1,196 employees with 1 version, 4 with 2) |
+| Independent cross-check | 4 raw change events counted straight from Bronze strings with `lag` → expects 1,204 ✅ |
+| Current versions | 1,200 (one per employee) |
+| Terminations | 0 in the first 14 days (raw day-14 snapshot also has 0 inactive) |
+| Input reconciliation | 16,800 Bronze rows (= SANITY_CHECKS) = 16,800 valid + 0 quarantined ✅ (re-checked after the QA fixes) |
+| Quarantine | 0 rows (the employee snapshots are clean; 200-day profile also found no invalid values and 0 duplicate `(emp_id, snapshot_date)`) |
+| DQ audit | 98 rows (7 checks × 14 days), all PASS |
+| Tests | `tests/test_hr_silver_scd2.py`, 9 passed: versions and closed intervals, A → B → A, departure, untracked change; invalid, duplicate and malformed rows quarantined (old version stays open); duplicate pick independent of row order; failed ERROR gate leaves the published table untouched; point-in-time join; out-of-order re-run identical (all columns); schema + audit; DQ check unit tests |
+| QA review | `lakehouse-qa-reviewer`: no blockers; 3 should-fix (quarantine rebuilt with history, deterministic same-day dedup into quarantine, missing tests) and the doc nits fixed |
+
+Note: because the job rebuilds from **all** Bronze snapshots, the `2026-01-01` run already shows all 1,204
+versions when Bronze holds 14 days. In the daily DAG, Bronze only holds dates up to the run date, so this only
+matters for re-runs, where it is the intended behaviour (re-runs never truncate history).
+
+200-day profile of the raw employees data (for the backfill): 240,000 rows, 1,200 employees every day, 113
+departures (`termination_date` always equals the first inactive snapshot date), 199 tracked changes over 197
+employees, no reactivations, no untracked-attribute changes, 1,000 NULL `manager_id` (valid: no manager).
+
+**Dedup scope (Gap 2), checked 2026-11-29 on all 200 landing days, read straight from the raw files:**
+
+| Dataset | Rows | Distinct keys | Keys duplicated within one day | Keys duplicated across days |
+| :--- | ---: | ---: | ---: | ---: |
+| `timesheets` (`ts_id`) | 507,382 | 461,306 | 44,874 | **0** |
+| `employee_surveys` (`survey_id`, 16 wave days) | 2,059 | 1,954 | 105 | **0** |
+| `expenses` (`exp_id`) | 101,491 | 92,264 | 9,003 | **0** |
+
+- No key appears in more than one daily batch, so **dedup within each `_batch_date` is enough**. There's no need to
+  check earlier Silver partitions, and each day can be processed (and re-run) on its own.
+- `timesheets`: `work_date` always equals the batch date. Of the 44,874 duplicated `ts_id` groups, 19,652 are exact
+  copies and 23,057 differ in `hours` (near-duplicates), so the tie-breaker has to choose between different values.
+- Holdout caveat: this is a property of the 200 delivered days. A WARN check on cross-day duplicates in Silver
+  would catch it if the holdout behaves differently.
 
 ## 3. eNPS Silver (Hnin)
 _Not started._ To record: 746 responses, 18 quarantined answers, 40 blank comments, survey wave windows.
