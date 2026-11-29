@@ -1,0 +1,152 @@
+# QA Verification Log
+
+> Evidence log, not a rulebook. DQ rules live in [`architecture.md` §6](./architecture.md), procedures in
+> [`runbook.md`](./runbook.md), expected counts in [`SANITY_CHECKS.md`](./SANITY_CHECKS.md).
+> Each domain owner fills their own section. Before opening a PR, run the `lakehouse-qa-reviewer`
+> subagent on the branch and update your section.
+
+---
+
+## 0. Requirement → Owner
+
+| Area | Requirement | Owner | Status |
+| :--- | :--- | :--- | :--- |
+| Bronze | Ingest all 10 datasets, metadata cols, idempotent | Hnin | Done — verified on 14-day slice |
+| HR | `silver_employees_scd2`, `silver_timesheets` (+ quarantine) | Hnin | Not started |
+| eNPS | `silver_survey_responses`, `silver_survey_answers` (+ quarantine) | Hnin | Not started |
+| Finance | `silver_fx_rates_daily`, `silver_invoices`, `silver_expenses` | Cli | |
+| CRM | `silver_clients`, `silver_crm_events` + skew evidence | Li | |
+| Gold | `gold_hr_enps_analytics`, `gold_employee_churn_features` (+ `gold_hr_attrition`, `gold_survey_comments`) | Hnin | Not started |
+| Gold | `gold_project_profitability` | _TBD_ | |
+| Gold | `gold_department_finance` | _TBD_ | |
+| Gold | `gold_client_engagement` | _TBD_ | |
+| DQ | DQ gate tasks (`dq_bronze_gate`, `dq_silver_gate`, `dq_gold_gate`) wiring | _TBD_ | |
+| Orchestration | DAG wiring, backfill idempotency | _TBD_ | |
+| Reporting | View 2 (HR, Attrition & eNPS) | Hnin | Not started |
+| Reporting | Views 1, 3, 4 | _TBD_ | |
+| Docs | `architecture.md` §1 diagram & §7, README | _TBD_ | |
+| Bonus | Churn model (ROC-AUC + feature importance) | Hnin | Not started |
+
+---
+
+## 1. Bronze Ingestion (Hnin)
+
+### 1.1 Test matrix
+
+| Test (`tests/test_bronze_ingestion.py`) | Covers |
+| :--- | :--- |
+| `test_all_tables_get_metadata_and_counts` | All 10 tables land; `_batch_date` / `_ingested_at` / `_source_file` present and non-null; returned counts |
+| `test_rerun_same_date_is_idempotent_and_other_dates_untouched` | Re-running a date keeps every table's count identical; other dates' partitions survive |
+| `test_rerun_replaces_partition_when_landing_changes` | Changed landing file replaces (not appends to) its partition |
+| `test_weekend_fx_and_non_wave_surveys_are_skipped` | Missing weekend `fx_rates` / non-wave `employee_surveys` → 0 rows, no error |
+| `test_missing_required_file_raises` | Missing mandatory file (`invoices`) fails the job |
+| `test_raw_values_are_preserved` | EU date string, negative amount, NULL `paid_at`, raw `payload` / `answers` JSON, out-of-range `enps_score`, Parquet native types |
+| `test_malformed_json_and_csv_rows_are_kept` | Broken JSONL line and over-long CSV row land in `_corrupt_record`, nothing dropped |
+| `test_invalid_batch_date_is_rejected` | Non-ISO / injected `batch_date` raises before any read or SQL |
+| `test_bronze_dq_gate_passes_weekend_and_fails_missing` | Gate passes on a weekend with no fx; fails on a weekday with missing tables; `row_count` audit rows written |
+| `test_check_non_empty_partition_weekend_rule` | PASS / FAIL / WARN semantics of `check_non_empty_partition` |
+| `test_vanished_optional_file_keeps_existing_bronze_partition` | A disappeared optional landing file keeps existing Bronze rows and logs a WARN |
+| `test_weekday_fx_gap_warns_and_gate_fails` | Missing weekday `fx_rates` logs a WARN in ingest and fails the Bronze gate (ERROR) |
+| `test_weekend_skip_logs_no_warning` | A normal weekend / non-wave skip logs no WARN |
+| `test_corrupt_records_check_warns_without_failing_gate` | `corrupt_records` WARN counts malformed rows per table; gate still passes; tables without the column are skipped |
+
+### 1.2 14-day reconciliation (`2026-01-01` – `2026-01-14`)
+
+Run 2026-11-29 into an isolated root: `spark-submit spark_jobs/bronze/run_bronze_range.py --start-date 2026-01-01
+--end-date 2026-01-14 --lakehouse-root /opt/workspace/lakehouse/_verify14` (local[2] in `spark-master`).
+"Landing (direct)" = rows counted straight from the raw files, independent of the Bronze code (done for the three
+tables that differ from the doc; the others match the doc exactly).
+
+| Table | Expected (SANITY_CHECKS §1.A) | Landing (direct) | Bronze | Partitions | `_corrupt_record` | Result |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: |
+| `clients` | 300 | | 300 | 1 snapshot | – | ✅ |
+| `projects` | 800 | | 800 | 1 snapshot | 0 | ✅ |
+| `survey_questions` | 10 | | 10 | 1 snapshot | 0 | ✅ |
+| `employees` | 16,800 | | 16,800 | 14 | 0 | ✅ |
+| `timesheets` | 34,675 | 36,368 | 36,368 | 14 | – | ⚠️ doc |
+| `fx_rates` | 60 / 10 partitions | | 60 | 10 (weekends skipped) | 0 | ✅ |
+| `invoices` | 4,445 | | 4,445 | 14 | 0 | ✅ |
+| `expenses` | 6,894 | 7,191 | 7,191 | 14 | 0 | ⚠️ doc |
+| `crm_events` | 42,507 | | 42,507 | 14 | 0 | ✅ |
+| `employee_surveys` | 760 | 787 | 787 | 6 (Jan 9–14) | 0 | ⚠️ doc |
+
+Bronze DQ gate: 266 `dq_audit_results` rows for the 14 days, **0 not PASS** (incl. weekend `fx_rates`). *Measured before
+the `corrupt_records` check was added; with it the gate emits 27 checks/day (378 for 14 days). `_corrupt_record`
+was 0 in every table, so those checks would all PASS.*
+
+**⚠️ The 3 mismatches are between SANITY_CHECKS and the delivered files, not Bronze.** Bronze equals the landing
+files exactly. The **distinct-key counts match the doc**, but the files carry more duplicate rows:
+
+| Dataset | Doc raw / distinct / extra | Files raw / distinct / extra |
+| :--- | :--- | :--- |
+| `timesheets` (`ts_id`) | 34,675 / 33,051 / 1,624 | 36,368 / **33,051** / 3,317 |
+| `expenses` (`exp_id`) | 6,894 / 6,552 / 342 | 7,191 / **6,552** / 639 |
+| `employee_surveys` (`survey_id`) | 760 / 746 / 14 | 787 / **746** / 41 |
+
+For `expenses` and `employee_surveys` the difference is explained by extra duplicates alone. **For `timesheets`
+it is not:** raw anomalies in the files are ~2× the doc (`project_id IS NULL` 3,674 vs 1,742; `hours <= 0` 1,770
+vs 876; `hours > 24` 1,906 vs 908). The files have only 1,693 more rows than the doc, yet 1,932 more NULL-project
+rows (and 1,892 more out-of-range-hours rows), so duplicates alone cannot account for it — the delivered timesheet
+data itself differs from what SANITY_CHECKS describes. **Do not assume the doc's anomaly figures or its ~29,771
+valid-row target will match after dedup**; Phase 2 will record the actual post-dedup counts. Open question for the
+prof: which version of the timesheet expectations applies to the delivered dataset.
+
+**Scope of "Done":** verified through `run_bronze_range.py` (same `run()` functions Airflow will call). The DAG
+tasks are still `EmptyOperator` placeholders — Airflow wiring is Phase 5, so Airflow-level verification is pending.
+
+### 1.3 Idempotency (re-run `2026-01-05`)
+
+Re-ran the full Bronze range runner (all 10 tables + Bronze DQ gate) for `2026-01-05` on top of the 14-day load.
+
+| Table | Rows before | Rows after re-run | Equal |
+| :--- | ---: | ---: | :---: |
+| `clients` | 300 | 300 | ✅ |
+| `projects` | 800 | 800 | ✅ |
+| `survey_questions` | 10 | 10 | ✅ |
+| `employees` | 16,800 | 16,800 | ✅ |
+| `timesheets` | 36,368 | 36,368 | ✅ |
+| `fx_rates` | 60 | 60 | ✅ |
+| `invoices` | 4,445 | 4,445 | ✅ |
+| `expenses` | 7,191 | 7,191 | ✅ |
+| `crm_events` | 42,507 | 42,507 | ✅ |
+| `employee_surveys` | 787 | 787 | ✅ |
+| `dq_audit_results` | 266 | 266 | ✅ |
+
+### 1.4 Findings & decisions
+- Text formats (CSV/JSON/JSONL) are read with all-string schemas in Bronze; typing happens in Silver. Malformed
+  records are kept in `_corrupt_record`. Parquet `timesheets` keeps its native types.
+- `crm_events.payload` and `employee_surveys.answers` are stored as raw JSON strings.
+- Missing optional daily files (weekend `fx_rates`, non-wave `employee_surveys`) are skipped and Bronze is left
+  untouched; if Bronze already holds that date (the landing file vanished), a WARN is logged and the rows are kept
+  (`test_vanished_optional_file_keeps_existing_bronze_partition`). Missing mandatory files fail the job.
+- Malformed JSON/CSV rows are kept in `_corrupt_record` (`test_malformed_json_and_csv_rows_are_kept`) and counted
+  by the `corrupt_records` WARN check in the Bronze gate. The assignment has no explicit corrupt-data rule; this
+  follows from §4.2.A "zero lossy transformations", §4.2.B "rather than silently dropped" and the rubric's "zero
+  silent data loss". Silver jobs must quarantine `_corrupt_record IS NOT NULL` rows (`malformed_record`).
+- Missing weekday `fx_rates`: ingest logs a WARN and continues; the Bronze gate's `non_empty_partition` (ERROR,
+  §4.3 hard check) stops the pipeline. The 200-day data has 142 fx files for exactly 142 weekdays.
+- **Survey waves:** the wave number is embedded in `survey_id` (`SRV-<date>-<wave>-<emp_id>`). In the 200-day data,
+  every 2026-01-09..16 row is wave `1` and every 2026-02-20..27 row is wave `2`. Silver will derive `survey_wave`
+  from `survey_id`, with contiguous-date clustering as a WARN cross-check.
+- **SANITY_CHECKS discrepancy:** raw counts for `timesheets`, `expenses`, `employee_surveys` exceed the doc because
+  the delivered files contain more duplicate rows; distinct keys match (see §1.2).
+
+---
+
+## 2. HR Silver (Hnin)
+_Not started._ To record: cross-day `ts_id` duplicate check result, 14-day valid count vs ~29,771, SCD2 overlap check.
+
+## 3. eNPS Silver (Hnin)
+_Not started._ To record: 746 responses, 18 quarantined answers, 40 blank comments, survey wave windows.
+
+## 4. Finance (Cli)
+_Owner to fill._
+
+## 5. CRM (Li)
+_Owner to fill._
+
+## 6. Gold, Orchestration & Reporting
+_Owners to fill._
+
+## 7. Full 200-day backfill & holdout readiness
+_To fill after the full backfill._

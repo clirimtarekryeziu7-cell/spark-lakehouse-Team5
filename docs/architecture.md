@@ -30,11 +30,34 @@ flowchart LR
 | Layer | Path Pattern | Partition Column(s) | Write / Idempotency Strategy |
 | :--- | :--- | :--- | :--- |
 | **Bronze (Full Load)** | `lakehouse/bronze/<table>` | None | Overwrite snapshot |
-| **Bronze (Daily Batch)** | `lakehouse/bronze/<table>` | `_batch_date` | <!-- TODO: e.g. replaceWhere or delete + append --> |
+| **Bronze (Daily Batch)** | `lakehouse/bronze/<table>` | `_batch_date` | Atomic `overwrite` + `replaceWhere _batch_date = DATE '<d>'` (`spark_jobs/common/io.py::replace_partition`). If an optional landing file is absent (weekend `fx_rates`, non-wave `employee_surveys`) the run is a no-op and Bronze is left untouched — a vanished/wiped landing file never erases raw history (a WARN is logged if Bronze already holds that date). A missing mandatory file fails the job. Withdrawing a delivered partition is a deliberate manual step (runbook §7). |
 | **Silver** | `lakehouse/silver/<table>` | <!-- TODO --> | <!-- TODO --> |
-| **Silver Quarantine** | `lakehouse/silver_quarantine/<table>` | `_batch_date` | Delete `_batch_date` + append |
+| **Silver Quarantine** | `lakehouse/silver_quarantine/<table>` | `_batch_date` | Atomic `replaceWhere` on `_batch_date` via `spark_jobs/common/io.py::replace_partition` (an empty batch clears the partition in the same commit). The reference `transform_clients.py` still uses delete + append; new Silver jobs should use the helper. |
 | **Gold** | `lakehouse/gold/<table>` | <!-- TODO --> | <!-- TODO --> |
 | **DQ Audit** | `lakehouse/dq/dq_audit_results` | `batch_date` | Delete `(batch_date, layer, table_name)` + append |
+
+### 2.1 Bronze Table Contract (owner: Hnin)
+
+Every Bronze table carries `_batch_date` (`date`), `_ingested_at` (`timestamp`), `_source_file` (`string`).
+Text sources (CSV / JSON / JSONL) are read with **all-string** schemas — Bronze never casts; Silver applies types.
+Malformed records are kept, not dropped: the row's raw text lands in `_corrupt_record` (all other columns NULL).
+Schemas are importable constants in the ingest modules.
+*Exception:* the prof-provided reference job `ingest_clients.py` is left unchanged, so `clients` has no
+`_corrupt_record` and no header check; a malformed `clients.csv` row would be read with NULLs (Li's Silver job should
+quarantine it).
+
+| Bronze table | Job / schema constant | Columns (all `string` unless noted) | Notes |
+| :--- | :--- | :--- | :--- |
+| `clients` | `ingest_clients.py` / `CLIENTS_RAW_SCHEMA` | `client_id, client_name, tier` | Full load (reference job) |
+| `projects` | `ingest_reference.py` / `PROJECTS_RAW_SCHEMA` | `project_id, client_id, budget_eur, status, _corrupt_record` | Full load |
+| `survey_questions` | `ingest_reference.py` / `SURVEY_QUESTIONS_RAW_SCHEMA` | `question_id, dimension, scale_min, scale_max, prompt_text, _corrupt_record` | Full load |
+| `employees` | `ingest_hr.py` / `EMPLOYEES_RAW_SCHEMA` | 15 source columns (`emp_id` … `snapshot_date`), `_corrupt_record` | Daily snapshot; empty CSV fields → NULL |
+| `timesheets` | `ingest_hr.py` / `TIMESHEETS_RAW_SCHEMA` | `ts_id, emp_id, project_id, work_date (date), hours (double)` | Parquet — native types kept |
+| `fx_rates` | `ingest_finance.py` / `FX_RATES_RAW_SCHEMA` | `rate_date, currency_from, currency_to, rate, _corrupt_record` | Weekdays only |
+| `invoices` | `ingest_finance.py` / `INVOICES_RAW_SCHEMA` | `inv_id, client_id, project_id, amount, currency, issued_at, paid_at, _corrupt_record` | Raw ISO / `DD.MM.YYYY` strings; negative `amount` kept |
+| `expenses` | `ingest_finance.py` / `EXPENSES_RAW_SCHEMA` | `exp_id, department, category, amount, currency, expense_date, _corrupt_record` | |
+| `crm_events` | `ingest_crm_surveys.py` / `CRM_EVENTS_RAW_SCHEMA` | `event_id, client_id, event_type, timestamp, payload, _corrupt_record` | `payload` = raw JSON text (parse with `from_json` / `get_json_object`) |
+| `employee_surveys` | `ingest_crm_surveys.py` / `EMPLOYEE_SURVEYS_RAW_SCHEMA` | `survey_id, emp_id, submitted_at, enps_score, overall_comment, answers, _corrupt_record` | `answers` = raw JSON array text; only on wave dates |
 
 ---
 
@@ -103,6 +126,11 @@ flowchart LR
 
 | Layer | Table | Check Name | Severity | Rule / Threshold | Action on Failure |
 | :--- | :--- | :--- | :---: | :--- | :--- |
+| Bronze | `employees`, `timesheets`, `invoices`, `expenses`, `crm_events` | `non_empty_partition` | `ERROR` | `_batch_date` partition has > 0 rows | Fail `dq_bronze_gate` |
+| Bronze | `fx_rates` | `non_empty_partition` | `ERROR` | > 0 rows on weekdays; empty allowed Sat/Sun (§4.3 hard check). The ingest job only logs a WARN for a missing weekday file; this gate is what stops the pipeline, so the failure lands in `dq_audit_results`. A weekday holiday in the holdout would need a holiday allow-list here. | Fail `dq_bronze_gate` |
+| Bronze | all tables with `_corrupt_record` (all except `clients`, `timesheets`) | `corrupt_records` | `WARN` | `_corrupt_record IS NOT NULL` count = 0 (malformed source rows kept in Bronze; "zero silent data loss") | Log; Silver quarantines them with `malformed_record` |
+| Bronze | `clients`, `projects`, `survey_questions` | `non_empty_partition` | `ERROR` | Snapshot has > 0 rows | Fail `dq_bronze_gate` |
+| Bronze | all 10 tables (`employee_surveys` only gets this one) | `row_count` | `INFO` | Always `PASS`; `total_count` = rows in the batch (feeds dashboard view 4) | Log only |
 | Silver | `silver_clients` | `not_null_client_id` | `ERROR` | `client_id IS NOT NULL` (Reference sample) | Fail task |
 | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> |
 

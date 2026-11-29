@@ -147,4 +147,16 @@ docker compose exec airflow-scheduler airflow dags trigger medallion_daily_pipel
   docker compose down -v
   docker compose up -d --build
   ```
+- **Bronze warns "No <dataset> landing file … but Bronze already holds N rows":** an optional landing file
+  (`fx_rates` / `employee_surveys`) disappeared after it was ingested. Bronze keeps the rows on purpose. Check
+  `./data/landing` (re-run `download_data --verify-only`). Only if the delivery was genuinely withdrawn, remove that
+  date deliberately:
+  ```bash
+  docker compose exec spark-master python3 -c "from spark_jobs.common.spark_session import get_spark_session; \
+  from spark_jobs.common.io import delete_partition; \
+  delete_partition(get_spark_session('withdraw'), '/opt/workspace/lakehouse/bronze/<dataset>', '<YYYY-MM-DD>')"
+  ```
+  This only removes Bronze. Afterwards re-run the Silver/Gold tasks for that date (and later dates for
+  full-recompute tables such as `silver_employees_scd2`) so downstream tables, quarantine and `dq_audit_results`
+  stop reflecting the withdrawn data.
 - <!-- TODO: Add any project-specific issues and fixes you encountered (e.g., weekend `fx_rates` sensor handling, Spark memory tuning, DuckDB Delta lock/refresh notes). -->
