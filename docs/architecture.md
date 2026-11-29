@@ -97,12 +97,48 @@ one SparkSession.
 4. Exact point-in-time join predicate used in `gold_project_profitability` when joining `silver_timesheets` on `work_date`.
 -->
 
-- **Interval Convention:** <!-- TODO: Closed or Half-open -->
-- **Open-End Sentinel:** <!-- TODO: e.g. 9999-12-31 or NULL -->
+Job: `spark_jobs/silver/transform_employees_scd2.py` (owner: Hnin). Output: `lakehouse/silver/silver_employees_scd2`
+(unpartitioned, schema constant `SILVER_EMPLOYEES_SCD2_SCHEMA`).
+
+- **Interval Convention:** **Closed** `[valid_from, valid_to]`. `valid_from` = first `snapshot_date` of the version;
+  `valid_to` = the day before the next version's `valid_from`. Daily snapshots make whole days the natural unit, so
+  a closed interval lets `BETWEEN` work directly.
+- **Open-End Sentinel:** `valid_to = DATE '9999-12-31'` with `is_current = true` (not NULL, so range predicates
+  need no `COALESCE`).
+- **Tracked attributes:** `department`, `role`, `hourly_rate_eur`, `is_active`, `termination_date`, `churn_type`.
+  A new version opens when the NULL-safe SHA-256 hash of these six (`_attr_hash`) differs from the same employee's
+  previous valid snapshot. Consecutive unchanged snapshots collapse into one version; a revert (A → B → A) creates a
+  new version each time. A departure (`is_active` → false, `termination_date` and `churn_type` set on the same day)
+  is one version change.
+- **Untracked attributes** (`full_name`, `seniority_level`, `work_mode`, `distance_km`, `manager_id`, `hire_date`,
+  `last_promotion_date`) are taken from the first snapshot of each version. None of them changed in the 200-day data.
+- **Build strategy:** full recompute from all `bronze/employees` snapshots, then overwrite (≈1,200 employees × ≤270
+  days). The result depends only on Bronze content, so re-running any `batch_date`, in any order, gives an identical
+  table, and backfills need no MERGE logic.
+- **Validation before history:** snapshot rows with a malformed record, NULL `emp_id`, bad `snapshot_date` (or one
+  that differs from `_batch_date`), out-of-domain `department` / `seniority_level` / `work_mode` / `churn_type`,
+  NULL `role`, non-numeric or ≤ 0 `hourly_rate_eur`, NULL or unparseable `hire_date`, unparseable
+  `last_promotion_date` / `termination_date`, or inconsistent termination fields (inactive without
+  `termination_date` / `churn_type`, or active with them) go to `silver_quarantine/employees` with `dq_reasons`,
+  partitioned by `_batch_date`. They are left out of the history, so the employee's previous version stays open
+  across that day. Quarantine is rebuilt together with the history on every run, so every row left out of the
+  history has a quarantine row, whichever dates were run.
+- **Same-day duplicates:** if an employee appears more than once in one snapshot, the valid copy with the lowest
+  `(_attr_hash, _row_hash)` is kept (`_row_hash` = hash of the whole Bronze row except `_ingested_at`, so the pick
+  does not depend on row order); the other copies are quarantined as `duplicate_snapshot`. None in the 200-day data.
+- **Publish order:** quarantine and `dq_audit_results` are written first; the SCD2 table is only overwritten after
+  the ERROR checks pass, so a broken history is never published (`test_failed_gate_keeps_published_history`).
+- **Using the table downstream:** it holds every version up to the latest Bronze date, and `is_current` means
+  "latest in Bronze", not "as of `batch_date`". Point-in-time consumers (especially `gold_employee_churn_features`)
+  must filter by date (`valid_from <= cutoff`, or `BETWEEN`), never by `is_current`, or they leak future data.
 - **Point-in-Time Join Condition:**
   ```sql
-  -- TODO: Paste your exact SQL / PySpark join predicate between silver_timesheets and silver_employees_scd2
+  ts.emp_id = emp.emp_id
+  AND ts.work_date BETWEEN emp.valid_from AND emp.valid_to
   ```
+  At most one version matches per `(emp_id, work_date)` (enforced by `scd2_no_overlaps`), and exactly one from the
+  employee's first snapshot onward, because versions are built contiguous (`valid_to` = next `valid_from` − 1 day).
+  Use `emp.hourly_rate_eur` from that version for `labor_cost_eur`.
 
 ---
 
@@ -112,6 +148,7 @@ one SparkSession.
 
 | Dataset | Business Key | Tie-Breaker Ordering Rule | Rationale |
 | :--- | :--- | :--- | :--- |
+| `employees` (snapshot) | `(emp_id, snapshot_date)` | Valid copies only, `ORDER BY _attr_hash, _row_hash`; losers → quarantine `duplicate_snapshot` | `_row_hash` covers the whole Bronze row (minus `_ingested_at`), so the pick is unique and independent of row order. See §3. |
 | `timesheets` | `ts_id` | <!-- TODO --> | <!-- TODO --> |
 | `expenses` | `exp_id` | <!-- TODO --> | <!-- TODO --> |
 | `employee_surveys` | `survey_id` | <!-- TODO --> | <!-- TODO --> |
@@ -216,6 +253,13 @@ Gold aggregation).
 | Silver | `silver_crm_events` | `payload_required_fields` | `WARN` | Count of Silver rows missing a payload field of their own `event_type` | Log; row stays in Silver |
 | Silver | `silver_crm_events` | quarantine routing | – | `malformed_record`, `missing_event_id`, `missing_client_id`, `invalid_timestamp`, `invalid_event_type`, `invalid_payload`, `unknown_client_id`, `duplicate_event_id` | Row goes to `silver_quarantine/crm_events` with `dq_reasons` |
 | Silver | `silver_projects` | quarantine routing | – | `malformed_record`, `missing_project_id`, `missing_client_id`, `unknown_client_id`, `invalid_budget` (missing or ≤ 0), `invalid_status`, `duplicate_project_id` | Row goes to `silver_quarantine/projects` with `dq_reasons` |
+| Silver | `silver_employees_scd2` | `expected_schema` | `ERROR` | Column names and types equal `SILVER_EMPLOYEES_SCD2_SCHEMA` | Fail task; table not overwritten |
+| Silver | `silver_employees_scd2` | `not_null_emp_id` | `ERROR` | `emp_id IS NOT NULL` | Fail task; table not overwritten |
+| Silver | `silver_employees_scd2` | `unique_emp_id_valid_from` | `ERROR` | `(emp_id, valid_from)` unique, no NULL key parts | Fail task; table not overwritten |
+| Silver | `silver_employees_scd2` | `scd2_no_overlaps` | `ERROR` | Per `emp_id`: `valid_from <= valid_to` and next `valid_from > valid_to` | Fail task; table not overwritten |
+| Silver | `silver_employees_scd2` | `scd2_single_current` | `ERROR` | Exactly one `is_current = true` per `emp_id`, and `is_current` ⇔ `valid_to = 9999-12-31` | Fail task; table not overwritten |
+| Silver | `silver_employees_scd2` | `row_count` | `INFO` | Versions in the table | Log only |
+| Silver | `employees` (quarantine) | `quarantine_ratio` | `WARN` | Quarantined snapshot rows in the batch > 8% | Log; rows in `silver_quarantine/employees` |
 | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> |
 
 ---
