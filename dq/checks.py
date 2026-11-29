@@ -304,17 +304,46 @@ def check_quarantine_ratio(
 
     `failed_count` = quarantined rows, `total_count` = valid + quarantined rows.
     """
-    total_count = valid_count + quarantined_count
-    ratio = quarantined_count / total_count if total_count else 0.0
+    return check_rate(
+        quarantined_count,
+        valid_count + quarantined_count,
+        check_name="quarantine_ratio",
+        max_ratio=max_ratio,
+        run_id=run_id,
+        batch_date=batch_date,
+        layer=layer,
+        table_name=table_name,
+        severity=severity,
+    )
+
+
+def check_rate(
+    failed_count: int,
+    total_count: int,
+    *,
+    check_name: str,
+    max_ratio: float = 0.0,
+    run_id: str,
+    batch_date: str | date,
+    layer: str,
+    table_name: str,
+    severity: str = "WARN",
+) -> DQCheckResult:
+    """Generic soft metric: flag when `failed_count / total_count > max_ratio`.
+
+    With the default `max_ratio=0.0`, any failed row raises the flag (count-style checks such
+    as zombie timesheets). `total_count = 0` always passes.
+    """
+    ratio = failed_count / total_count if total_count else 0.0
     return DQCheckResult(
         run_id=run_id,
         batch_date=_parse_batch_date(batch_date),
         layer=layer,
         table_name=table_name,
-        check_name="quarantine_ratio",
+        check_name=check_name,
         severity=severity.upper(),
         status=_status(ratio > max_ratio, severity),
-        failed_count=int(quarantined_count),
+        failed_count=int(failed_count),
         total_count=int(total_count),
         checked_at=datetime.now(timezone.utc),
     )

@@ -31,7 +31,9 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | **Bronze (Full Load)** | `lakehouse/bronze/<table>` | None | Overwrite snapshot |
 | **Bronze (Daily Batch)** | `lakehouse/bronze/<table>` | `_batch_date` | Atomic `overwrite` + `replaceWhere _batch_date = DATE '<d>'` (`spark_jobs/common/io.py::replace_partition`). If an optional landing file is absent (weekend `fx_rates`, non-wave `employee_surveys`) the run is a no-op and Bronze is left untouched — a vanished/wiped landing file never erases raw history (a WARN is logged if Bronze already holds that date). A missing mandatory file fails the job. Withdrawing a delivered partition is a deliberate manual step (runbook §7). |
-| **Silver** | `lakehouse/silver/<table>` | <!-- TODO --> | <!-- TODO --> |
+| **Silver** | `lakehouse/silver/<table>` | <!-- TODO: other tables --> | <!-- TODO: other tables --> |
+| ↳ `silver_employees_scd2` | `lakehouse/silver/silver_employees_scd2` | None | Full recompute from all Bronze snapshots + overwrite, after the ERROR checks pass (§3). Quarantine `silver_quarantine/employees` is rebuilt with it (partitioned by `_batch_date`). |
+| ↳ `silver_timesheets` | `lakehouse/silver/silver_timesheets` | `_batch_date` | Per batch: dedup + validate, ERROR checks, then `replace_partition` for `silver_quarantine/timesheets` and Silver (two commits; if the second fails, re-run the date). Quarantine rows keep the Bronze values after trimming (blank → NULL); the raw row stays in Bronze. Needs `silver_employees_scd2` first (termination check); DAG wiring is Phase 5. |
 | **Silver Quarantine** | `lakehouse/silver_quarantine/<table>` | `_batch_date` | Atomic `replaceWhere` on `_batch_date` via `spark_jobs/common/io.py::replace_partition` (an empty batch clears the partition in the same commit). The reference `transform_clients.py` still uses delete + append; new Silver jobs should use the helper. |
 | **Gold** | `lakehouse/gold/<table>` | <!-- TODO --> | <!-- TODO --> |
 | **DQ Audit** | `lakehouse/dq/dq_audit_results` | `batch_date` | Delete `(batch_date, layer, table_name)` + append |
@@ -149,7 +151,7 @@ Job: `spark_jobs/silver/transform_employees_scd2.py` (owner: Hnin). Output: `lak
 | Dataset | Business Key | Tie-Breaker Ordering Rule | Rationale |
 | :--- | :--- | :--- | :--- |
 | `employees` (snapshot) | `(emp_id, snapshot_date)` | Valid copies only, `ORDER BY _attr_hash, _row_hash`; losers → quarantine `duplicate_snapshot` | `_row_hash` covers the whole Bronze row (minus `_ingested_at`), so the pick is unique and independent of row order. See §3. |
-| `timesheets` | `ts_id` | <!-- TODO --> | <!-- TODO --> |
+| `timesheets` | `ts_id` (within one `_batch_date`) | `ORDER BY` valid hours (`0 < hours <= 24`) first, non-NULL `project_id` first, `hours ASC`, then a hash of the whole source row; rank > 1 → quarantine `duplicate_ts_id` (plus any rule the copy also breaks) | Copies only ever differ in `hours` (by 0.25–1.5 h). A usable copy beats an unusable one; among usable copies the lower value is kept so labour cost is never overstated. The row hash makes the order total, so the result doesn't depend on file row order. No `ts_id` spans two batches in the 200 days, so per-batch dedup is enough (`cross_batch_duplicate_ts_id` WARN guards the holdout). |
 | `expenses` | `exp_id` | <!-- TODO --> | <!-- TODO --> |
 | `employee_surveys` | `survey_id` | <!-- TODO --> | <!-- TODO --> |
 
@@ -260,6 +262,13 @@ Gold aggregation).
 | Silver | `silver_employees_scd2` | `scd2_single_current` | `ERROR` | Exactly one `is_current = true` per `emp_id`, and `is_current` ⇔ `valid_to = 9999-12-31` | Fail task; table not overwritten |
 | Silver | `silver_employees_scd2` | `row_count` | `INFO` | Versions in the table | Log only |
 | Silver | `employees` (quarantine) | `quarantine_ratio` | `WARN` | Quarantined snapshot rows in the batch > 8% | Log; rows in `silver_quarantine/employees` |
+| Silver | `silver_timesheets` | `row_reconciliation` | `ERROR` | Rows out of dedup + validation = Bronze rows in the batch (no join multiplied or lost rows) | Fail task; partition not replaced |
+| Silver | `silver_timesheets` | `expected_schema`, `not_null_ts_id`, `unique_ts_id` | `ERROR` | Schema = `SILVER_TIMESHEETS_SCHEMA`; `ts_id` not NULL and unique in the batch (guards against regressions in the dedup logic) | Fail task; partition not replaced |
+| Silver | `silver_timesheets` | `row_count` | `INFO` | Valid rows in the batch | Log only |
+| Silver | `silver_timesheets` | `cross_batch_duplicate_ts_id` | `WARN` | Valid `ts_id`s already in another Silver batch > 0 | Log (per-batch dedup assumption broken) |
+| Silver | `timesheets` (quarantine) | `quarantine_ratio` | `WARN` | Rule violations ÷ deduplicated rows > 8% (duplicates excluded) | Log; rows in `silver_quarantine/timesheets` with `dq_reasons`: `missing_project_id`, `non_positive_hours`, `hours_exceed_24`, `post_termination_entry`, `unknown_emp_id`, `unknown_project_id`, `missing_*` |
+| Silver | `timesheets` | `duplicate_rate` | `WARN` | Extra `ts_id` copies ÷ raw rows > 5% | Log; copies in quarantine as `duplicate_ts_id` |
+| Silver | `timesheets` | `zombie_timesheets` | `WARN` | Any kept entry with `work_date >=` the employee's earliest `termination_date` in `silver_employees_scd2` (not only the version valid on `work_date`, so a quarantined or backdated termination snapshot is still caught; assumes no rehires) | Log; rows quarantined as `post_termination_entry` |
 | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> |
 
 ---
