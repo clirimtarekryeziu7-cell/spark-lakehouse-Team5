@@ -1,25 +1,27 @@
-"""Bronze ingestion skeleton for `projects` and `survey_questions` (full-load reference datasets).
+"""Bronze ingestion for the full-load reference datasets `projects` and `survey_questions`.
 
-TODO (Student Deliverable):
-1. Ingest `<landing_root>/projects/projects.csv` (header=True, explicit schema:
-   `project_id`, `client_id`, `budget_eur`, `status`).
-2. Ingest `<landing_root>/survey_questions/survey_questions.json` (multiline JSON array
-   of 10 question definitions: `question_id`, `dimension`, `scale_min`, `scale_max`,
-   `prompt_text`).
-3. Append standardized Bronze metadata (`_batch_date`, `_ingested_at`, `_source_file`).
-4. Write idempotently to `<lakehouse_root>/bronze/projects` and
-   `<lakehouse_root>/bronze/survey_questions` (Delta Lake).
+- `projects/projects.csv` (header, explicit all-string schema).
+- `survey_questions/survey_questions.json` (multi-line JSON array of 10 question definitions).
 
-Reference: `docs/STUDENT_ASSIGNMENT.md` (Sections 3.1, 3.3, 4.2.A) and `docs/SANITY_CHECKS.md`.
+Both are full snapshots, so each run overwrites the Bronze table (idempotent).
+Text sources are read as strings with zero lossy casting; Silver applies types.
 """
 
 from __future__ import annotations
 
 import argparse
 
-from pyspark.sql import SparkSession
+from pyspark.sql import DataFrame, SparkSession
 
-from spark_jobs.common.spark_session import get_spark_session
+from spark_jobs.common.io import CORRUPT_RECORD_COL, ingest_full_load_file, string_schema
+from spark_jobs.common.spark_session import get_lakehouse_root, get_landing_root, get_spark_session
+
+PROJECTS_RAW_SCHEMA = string_schema(
+    "project_id", "client_id", "budget_eur", "status", corrupt_record=True
+)
+SURVEY_QUESTIONS_RAW_SCHEMA = string_schema(
+    "question_id", "dimension", "scale_min", "scale_max", "prompt_text", corrupt_record=True
+)
 
 
 def run(
@@ -27,11 +29,41 @@ def run(
     batch_date: str,
     landing_root: str | None = None,
     lakehouse_root: str | None = None,
-) -> None:
-    """TODO: Implement Bronze ingestion for `projects` and `survey_questions`."""
-    raise NotImplementedError(
-        "TODO: Implement Bronze ingestion for projects & survey_questions (see ingest_clients.py)."
-    )
+) -> dict[str, int]:
+    """Ingest `projects` and `survey_questions`; return row counts per Bronze table."""
+    landing = get_landing_root(landing_root)
+    lakehouse = get_lakehouse_root(lakehouse_root)
+
+    def read_projects(path: str) -> DataFrame:
+        return (
+            spark.read.option("header", "true")
+            .option("enforceSchema", "false")
+            .option("columnNameOfCorruptRecord", CORRUPT_RECORD_COL)
+            .schema(PROJECTS_RAW_SCHEMA)
+            .csv(path)
+        )
+
+    def read_questions(path: str) -> DataFrame:
+        return (
+            spark.read.option("multiLine", "true")
+            .option("columnNameOfCorruptRecord", CORRUPT_RECORD_COL)
+            .schema(SURVEY_QUESTIONS_RAW_SCHEMA)
+            .json(path)
+        )
+
+    common = dict(batch_date=batch_date, landing_root=landing, lakehouse_root=lakehouse)
+    return {
+        "projects": ingest_full_load_file(
+            spark, dataset="projects", relative_path="projects.csv", read_fn=read_projects, **common
+        ),
+        "survey_questions": ingest_full_load_file(
+            spark,
+            dataset="survey_questions",
+            relative_path="survey_questions.json",
+            read_fn=read_questions,
+            **common,
+        ),
+    }
 
 
 def parse_args() -> argparse.Namespace:
@@ -46,6 +78,7 @@ if __name__ == "__main__":
     args = parse_args()
     spark = get_spark_session("bronze-ingest-reference")
     try:
-        run(spark, args.batch_date, args.landing_root, args.lakehouse_root)
+        counts = run(spark, args.batch_date, args.landing_root, args.lakehouse_root)
+        print(f"Bronze reference ingest batch_date={args.batch_date}: {counts}")
     finally:
         spark.stop()
