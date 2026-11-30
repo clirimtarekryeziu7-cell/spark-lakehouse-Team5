@@ -396,7 +396,24 @@ Method, before/after metrics, limits and Spark UI screenshots: [`architecture.md
 - Not covered here: `gold_client_engagement`, CRM reporting view and DAG wiring.
 
 ## 6. Gold, Orchestration & Reporting
-_Owners to fill._
+
+### 6.1 HR & eNPS Gold (Hnin)
+
+Definitions: `docs/architecture.md` §2.2. Ran all four jobs with `batch_date = 2026-01-14` on the 14-day Silver
+(2026-11-30).
+
+| Table | Result |
+| :--- | :--- |
+| `gold_hr_enps_analytics` | 87 cells; Σ `respondent_count` = 742 = valid responses ✅; Σ `headcount` = 1,200 (wave 1 start); company eNPS = (53 − 543) ÷ 742 × 100 = **−66.04**; attrition windows not complete yet (first departure is after day 14) |
+| `gold_employee_churn_features` | 1,200 rows (= active on the as-of date ✅); 742 responded to wave 1; cut-off 2026-01-15 on the 14-day slice (wave 1 only reaches Jan 14 here; 2026-01-17 on 200 days); all labels NULL (`label_observed = false`) because the 90-day horizon isn't in the data yet — correct, not "stayed" |
+| `gold_hr_attrition` | 54 cells; compa buckets: `below_0.90` 296 · `0.90-1.10` 628 · `above_1.10` 276 employees |
+| `gold_survey_comments` | 8,103 = 7,361 answer comments (7,422 valid answers − 61 blank) + 742 overall comments ✅; no `emp_id` / `survey_id` / `survey_date`; 857 comments from cells with < 5 respondents have seniority / work mode suppressed |
+| Company driver averages (from `avg × n`) | Q02 3.08 · Q03 3.07 · Q04 3.29 · Q05 3.08 · Q06 3.20 · Q07 3.03 · Q08 3.18 · Q09 3.09 · Q10 2.92 (e.g. 742 Q02 answers, 743 Q10) |
+| DQ audit | 24 Gold audit rows (19 ERROR, 1 WARN, 4 INFO), all PASS, after the QA fixes |
+| Tests | `tests/test_gold_hr_enps.py`, 8 passed, on a hand-computable fixture: cell placement by the version valid on the survey date (incl. an employee who changed department between wave start and answering), eNPS, driver averages and their answer counts, headcount and 90-day attrition incl. a pre-wave leaver excluded, completeness following the data (not `batch_date`) and surviving an old-date re-run; churn cut-off / as-of, compa ratio vs peer median, timesheet features, wave-1 scores (not wave 2), label 1 / NULL / 0 as the horizon gets observed and kept on an old-date re-run, **post-cut-off raise and timesheet change no feature**, **late-arriving timesheet excluded**, backdated termination counted in churn and attrition, separate wave partitions + re-run, unknown wave no-op; attrition buckets; comments without identifiers, salted non-reproducible ids, small-group suppression |
+| QA review | `lakehouse-qa-reviewer`: 1 blocker fixed (unsalted `comment_id` hash was reversible to the employee → per-run salt, exact date dropped, small-group suppression). Should-fix fixed: labels / completeness use the data horizon, not `batch_date`; backdated terminations counted; deterministic departure pick; `n_qXX` answer counts; driver-answer reconciliation and one-response-per-wave ERROR checks (replacing two that couldn't fail); late timesheets excluded. Open: DAG tasks for the HR marts (Phase 5). |
+
+Open: the real attrition and churn labels can only be checked on the 200-day backfill (113 departures, wave 2).
 
 ## 7. Full 200-day backfill & holdout readiness
 _To fill after the full backfill._ HR targets from SANITY_CHECKS (200 days): **1,399** SCD2 versions, **113**

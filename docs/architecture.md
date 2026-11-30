@@ -40,6 +40,8 @@ flowchart LR
 | **Silver Quarantine** | `lakehouse/silver_quarantine/<table>` | `_batch_date` | Atomic `replaceWhere` on `_batch_date` via `spark_jobs/common/io.py::replace_partition` (an empty batch clears the partition in the same commit). The reference `transform_clients.py` still uses delete + append; new Silver jobs should use the helper. |
 | **Gold** | `lakehouse/gold/<table>` | <!-- TODO --> | <!-- TODO --> |
 | ↳ `gold_department_finance` | `lakehouse/gold/gold_department_finance` | None | Rebuilt from all of `silver_expenses` and overwritten after its DQ gate passes (re-running any date gives the same table). |
+| ↳ `gold_hr_enps_analytics`, `gold_hr_attrition`, `gold_survey_comments` | `lakehouse/gold/<table>` | None | Full recompute from Silver + overwrite, after the ERROR checks pass (small tables; any re-run gives the same result for the same Silver). See §2.3. |
+| ↳ `gold_employee_churn_features` | `lakehouse/gold/gold_employee_churn_features` | `snapshot_wave` | One snapshot per survey wave (`--cutoff-wave`, default 1), atomic `replaceWhere snapshot_wave = N`; other waves untouched. See §2.3. |
 | **DQ Audit** | `lakehouse/dq/dq_audit_results` | `batch_date` | Delete `(batch_date, layer, table_name)` + append |
 
 ### 2.1 Bronze Table Contract (owner: Hnin)
@@ -91,6 +93,27 @@ and `payload_raw` keeps the original.
 
 `event_id` dedup does not look across batches. `run_crm_range.py` runs the three CRM Silver jobs over a date range in
 one SparkSession.
+
+### 2.3 HR & eNPS Gold definitions (owner: Hnin)
+
+Shared logic in `spark_jobs/gold/hr_common.py`, so all four marts use the same definitions:
+
+| Concept | Definition |
+| :--- | :--- |
+| Survey wave window | First to last `survey_date` of the wave in `silver_survey_responses` (wave number parsed from `survey_id` in Silver). |
+| Employee attributes "as of" a date | The `silver_employees_scd2` version with `date BETWEEN valid_from AND valid_to`. Never `is_current` (that is the latest Bronze date and would leak the future). |
+| Departure | Earliest `termination_date` across the employee's versions, with its `churn_type` (ties → latest version, deterministic). |
+| Data horizon (`data_through`) | Latest `_batch_date` in `silver_timesheets` (a mandatory daily table). Labels and "window complete" flags use this, **not** the run's `batch_date`: re-running an old date never turns observed labels back to NULL, and a run whose Silver is behind never claims days it hasn't seen. |
+| eNPS | `(promoters − detractors) ÷ respondents × 100` (SANITY_CHECKS §2.1), from valid responses; respondent placed by their version on `survey_date`. NULL without respondents. |
+| Driver averages `avg_q02`…`avg_q10` | Mean `numeric_score` of valid `silver_survey_answers` (incl. answers of responses quarantined only for their eNPS value), cell taken on the answer's `_batch_date`. `n_q02`…`n_q10` = answers behind each average; roll cells up as Σ(avg × n) ÷ Σ n, never by averaging averages. |
+| Attrition rate | Headcount = active employees on `wave_start` (cell as of that day). Terminations = those of them who depart before `wave_start + 90 days` (incl. a termination later backdated to before `wave_start`: they were in the headcount), split by `churn_type`. Rate = terminations ÷ headcount (0–1). `attrition_window_complete = data_through >= wave_start + 89 days`. |
+| `compa_ratio` | `hourly_rate_eur ÷ median(hourly_rate_eur)` of employees active on the same date in the same `(department, seniority_level)` (exact median). Buckets: `below_0.90`, `0.90-1.10`, `above_1.10`. |
+| Churn cut-off | Day after the wave's last `survey_date` (wave 1 = Jan 9–16 → 2026-01-17, "day 17"). As-of date = cut-off − 1. Population = employees active on the as-of date. Every feature reads only data dated before the cut-off; timesheets must also have *arrived* before it (`_batch_date < cut-off`). Grain is `(emp_id, snapshot_wave)`: train on `snapshot_wave = 1`. |
+| Churn label | `churned_within_quarter` = 1 if the employee departs on or before cut-off + 89 days (incl. a backdated termination: they were active on the as-of date); 0 once `data_through` reaches that day; **NULL** until then (`label_observed = false`), so "not yet observed" is never read as "stayed". |
+| Comment privacy | `gold_survey_comments` has no `emp_id`, `survey_id` (embeds the employee number) or exact `survey_date` (only `survey_wave`). `comment_id = sha2(random per-run salt ‖ survey_id ‖ question_id)`: unique, not reversible, changes on every rebuild. Cells `(department, seniority_level, work_mode, survey_wave)` with fewer than 5 respondents get `seniority_level` / `work_mode` set to NULL (`attributes_suppressed = true`). |
+
+Note: with only the 14-day slice, wave 1 looks complete on Jan 14, so the churn cut-off is 2026-01-15. On the full
+200 days it is 2026-01-17 as the assignment specifies; no date is hard-coded.
 
 ---
 
@@ -313,6 +336,17 @@ batch (§4.3 wording); tables with duplicates also report them separately as `du
 | Silver | `silver_expenses` | quarantine routing | – | `malformed_record`, `missing_exp_id`, `missing_department`, `invalid_category` (not one of the 7 assignment categories), `invalid_amount` (non-numeric, NaN or infinite), `invalid_currency`, `invalid_date` (not `YYYY-MM-DD`), `duplicate_exp_id` | Row goes to `silver_quarantine/expenses` with `dq_reasons` |
 | Silver | `silver_invoices` | quarantine routing | – | `malformed_record`, `missing_inv_id`, `invalid_amount`, `invalid_currency`, `invalid_date` (`issued_at` / `paid_at` neither ISO nor `DD.MM.YYYY`), `orphan_project_id`, `duplicate_inv_id`. Credit notes and NULL `paid_at` stay valid | Row goes to `silver_quarantine/invoices` with `dq_reasons` |
 | Gold | `gold_department_finance` | `expected_schema`, `not_null_department`, `not_null_category`, `not_null_year_month`, `not_null_total_expense_eur`, `unique_grain`, `expense_reconciliation` | `ERROR` | Columns and types as documented; grain keys and totals non-null; one row per (`department`, `category`, `year_month`); `SUM(expense_count)` = `silver_expenses` rows | Fail task before Gold is written |
+| Gold | `gold_hr_enps_analytics` | `expected_schema`, `not_null_survey_wave`, `unique_department_seniority_level_work_mode_survey_wave` | `ERROR` | Schema; cell key not NULL and unique | Fail task; table not overwritten |
+| Gold | `gold_hr_enps_analytics` | `respondent_reconciliation` | `ERROR` | Σ `respondent_count` = valid responses (each needs an SCD2 version on its `survey_date`) | Fail task |
+| Gold | `gold_hr_enps_analytics` | `driver_answer_reconciliation` | `ERROR` | Σ `n_q02..n_q10` = valid Q02–Q10 answers (each needs an SCD2 version on its date) | Fail task |
+| Gold | `gold_hr_enps_analytics` | `one_response_per_emp_per_wave` | `ERROR` | No employee with two valid responses in one wave (Silver only WARNs; here it would double-count) | Fail task |
+| Gold | `gold_employee_churn_features` | `expected_schema`, `not_null_emp_id`, `unique_emp_id_snapshot_wave` | `ERROR` | Schema; `(emp_id, snapshot_wave)` unique | Fail task; partition not replaced |
+| Gold | `gold_employee_churn_features` | `population_reconciliation` | `ERROR` | Rows = employees active on the as-of date | Fail task |
+| Gold | `gold_employee_churn_features` | `no_feature_leakage` | `ERROR` | Guard: `as_of_date < cutoff_date` for every row. The real proof is in the tests: data dated or delivered after the cut-off changes no feature (`test_churn_features_ignore_data_after_cutoff`, `test_late_arriving_timesheet_is_not_a_feature`) | Fail task |
+| Gold | `gold_employee_churn_features` | `compa_ratio_not_null` | `WARN` | Rows without a `compa_ratio` > 0 | Log |
+| Gold | `gold_hr_attrition` | `expected_schema`, `unique_department_work_mode_compa_ratio_bucket_survey_wave`, `compa_bucket_not_null`, `attrition_rate_in_range` | `ERROR` | Schema; cell key unique; every employee bucketed (a NULL `compa_ratio` would drop out of the breakdown, so ERROR here, WARN in the churn table where the row still exists); rates within [0, 1] | Fail task |
+| Gold | `gold_survey_comments` | `expected_schema`, `not_null_comment_text`, `unique_comment_id`, `comment_reconciliation` | `ERROR` | Schema; text present; one row per comment; every Silver comment reaches Gold | Fail task |
+| Gold | all four | `row_count` | `INFO` | Rows written | Log only |
 | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> |
 
 ---
