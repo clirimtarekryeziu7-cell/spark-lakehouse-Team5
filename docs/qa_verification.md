@@ -195,7 +195,38 @@ employees, no reactivations, no untracked-attribute changes, 1,000 NULL `manager
   would catch it if the holdout behaves differently.
 
 ## 3. eNPS Silver (Hnin)
-_Not started._ To record: 746 responses, 18 quarantined answers, 40 blank comments, survey wave windows.
+**`silver_survey_responses` / `silver_survey_answers` (14-day slice, 2026-11-29):** ran `transform_surveys.py` for
+each date 2026-01-01..14 on the real Bronze. Jan 1–8 have no survey rows; because Bronze already held all 14 days,
+those runs wrote empty partitions and audit rows. In the daily DAG, Bronze has no survey table before the first wave,
+so those runs are no-ops with no audit rows.
+
+| Check | Expected (SANITY_CHECKS §1.B) | Result |
+| :--- | ---: | :--- |
+| Raw submissions | 760 | 787 (Bronze = files, §1.2) |
+| Distinct `survey_id` | 746 | 746 ✅ (41 duplicate copies → quarantine `duplicate_survey_id`; all exact copies) |
+| Valid responses | – | **742**; 4 quarantined as `enps_score_out_of_range` (`enps_score = -1`). Independent cross-check: distinct `survey_id` with `enps_score` in 0–10 straight from Bronze = 742 ✅ |
+| Response reconciliation | – | 787 Bronze = 742 Silver + 45 quarantine ✅ |
+| Exploded answers | 7,460 | 7,460 = 7,422 Silver + 38 quarantine ✅ (746 × 10) |
+| Out-of-range answers | 18 | **38** `score_out_of_range` ⚠️ doc (same count found straight from Bronze; ~2× like the other anomalies, §1.2) |
+| Blank / NULL `written_answer` | 40 | **62** ⚠️ doc: 61 on valid answers (`has_written_comment = false`) + 1 on a quarantined answer |
+| `enps_score` vs Q01 | – | 0 mismatches (`enps_matches_q01` PASS) |
+| eNPS categories | – | Detractor 543 · Passive 146 · Promoter 53 |
+| Survey wave | Jan 9–16 = wave 1 | All 742 responses wave 1, `survey_date` Jan 9–14, contiguous (`survey_wave_contiguous` PASS) |
+| DQ audit | – | 19 checks per wave day (after the QA fixes); all ERROR checks PASS, incl. `question_catalog_valid`. WARN only `duplicate_rate` on 3 of the 6 wave days (> 5%). Answer quarantine ratio ~0.5%, response ratio ~0.5%, missing comments ~0.8%, answer count, cross-batch id, one response per employee per wave: all PASS. Counts identical to the run before the fixes. |
+| Re-run `2026-01-12` on real data | – | Responses, answer and quarantine counts and audit row count identical ✅ |
+| Tests | – | `tests/test_enps_silver_surveys.py`, 9 passed: exact and near duplicates (latest wins); all eNPS categories; eNPS -1, 11 and non-numeric (response quarantined, valid answers kept); broken answers JSON; malformed record; missing `survey_id`; bad `submitted_at`; `survey_id`/`emp_id` mismatch (answers quarantined as `invalid_parent_response`); out-of-range, non-integer, unknown-question, wrong-dimension and repeated answers; blank / NULL comments; 9-answer response; all ERROR checks; broken catalog fails the gate with nothing published; resubmission on another day and second response in a wave WARN; wave gap WARN; empty wave day; re-run idempotency; schemas; no-op before the first wave |
+| QA review | – | `lakehouse-qa-reviewer`: no blockers. Fixed: answers of identity-invalid parents quarantined; `question_catalog_valid` ERROR; cross-batch and per-wave holdout WARNs; reconciliation from the written frames; `invalid_survey_date`; answer-count WARN; Q01 check counts a missing Q01; raw-value row hash; doc nits |
+
+**Decision: out-of-range `enps_score`.** The response is quarantined (it can't be categorised and would distort
+eNPS), but its other 9 answers are valid and stay in `silver_survey_answers`, so driver averages keep them. Gold
+computes eNPS from `silver_survey_responses` and driver averages from `silver_survey_answers`. This exception covers
+only `enps_score_out_of_range` / `invalid_enps_score`: a response quarantined for anything else (emp mismatch, bad
+timestamp, missing id, malformed) sends all its answers to quarantine as `invalid_parent_response`.
+
+**Holdout guards (QA review):** no `survey_id` spans two batches and no employee answers twice in a wave in the 200
+days (reviewer checked all 2,059 raw rows). The job now WARNs if either happens (`cross_batch_duplicate_survey_id`,
+`one_response_per_emp_per_wave`) and fails on a broken question catalog (`question_catalog_valid` ERROR). Wave 2
+(Feb 20–27, incl. the only `enps_score = 11` rows) is only covered by tests so far; check it in the 200-day backfill.
 
 ## 4. Finance (Cli)
 
