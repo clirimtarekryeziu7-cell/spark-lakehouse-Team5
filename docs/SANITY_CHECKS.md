@@ -14,36 +14,55 @@ Use this reference to verify your Bronze ingestion and Silver data-quality logic
 | `projects` | Full Load CSV | 1 file | **800** |
 | `survey_questions` | Full Load JSON | 1 JSON array | **10** |
 | `employees` | Daily Snapshot CSV | 14 daily partitions | **16,800** (1,200 / day) |
-| `timesheets` | Daily Parquet | 14 daily partitions | **34,675** |
+| `timesheets` | Daily Parquet | 14 daily partitions | **36,368** |
 | `fx_rates` | Weekday-Only JSON | **10** partitions (4 weekend days omitted) | **60** (6 pairs / weekday) |
 | `invoices` | Daily JSONL | 14 daily partitions | **4,445** |
-| `expenses` | Daily CSV | 14 daily partitions | **6,894** |
+| `expenses` | Daily CSV | 14 daily partitions | **7,191** |
 | `crm_events` | Daily JSONL | 14 daily partitions | **42,507** |
-| `employee_surveys` | Daily Pulse JSONL | Pulse Wave 1 (Days 9–16; Days 9–14 here) | **760** |
+| `employee_surveys` | Daily Pulse JSONL | **6** daily partitions (Pulse Wave 1: Days 9–16; Days 9–14 here) | **787** |
 
 ### B. Silver Data Quality & Skew Expectations (Days 1–14)
 
 - **`timesheets`:**
-  - Total raw rows: **34,675** (`33,051` distinct `ts_id` values; **1,624** extra duplicate/near-duplicate rows)
-  - Raw anomalies present before deduplication: **1,742** rows with `project_id IS NULL`, **876** rows with `hours <= 0`, **908** rows with `hours > 24`
-  - Expected valid rows after deduplicating on `ts_id` (keeping first) and quarantining invalid rows (`NULL project_id`, `hours <= 0`, `hours > 24`): **~29,771** *(exact count varies slightly depending on your deterministic tie-breaker between exact and near-duplicates)*
+  - Total raw rows: **36,368** (`33,051` distinct `ts_id` values; **3,317** extra duplicate/near-duplicate rows)
+  - Raw anomalies present before deduplication: **3,674** rows with `project_id IS NULL`, **1,770** rows with `hours <= 0`, **1,906** rows with `hours > 24` (**6,966** raw rows failing at least one condition due to overlapping anomalies; **0** post-termination entries in Days 1–14)
+  - Expected valid rows after deduplicating on `ts_id` and quarantining invalid rows (`NULL project_id`, `hours <= 0`, `hours > 24`): **26,709–26,711** (`26,709` keeping first; `6,342` quarantined distinct `ts_id`s, `~19.2%`) *(exact count within that 2-row range depends on your deterministic tie-breaker between exact and near-duplicates)*
 - **`fx_rates`:**
   - Days `2026-01-03`, `2026-01-04`, `2026-01-10`, and `2026-01-11` (Saturdays & Sundays) have no raw files.
   - After generating a full 14-day calendar spine (`14 × 6 pairs`), `silver_fx_rates_daily` must contain **84 rows** with **0 NULL rates**.
 - **`invoices`:**
   - Total raw rows: **4,445**
-  - European date strings (`DD.MM.YYYY`) in `issued_at`: **211** rows (must parse cleanly alongside ISO `YYYY-MM-DD`)
+  - European date strings (`DD.MM.YYYY`): **441** rows in `issued_at` and **274** rows in `paid_at` (**690** rows with at least one EU date string; must parse cleanly alongside ISO `YYYY-MM-DD`)
   - Orphan `project_id` references (`PRJ_ORPHAN_*`) to quarantine: **43** rows (`~0.97%`)
-  - Valid negative **credit notes** (`amount < 0`, retained in Silver): **232** rows
-  - Open / unpaid invoices (`paid_at IS NULL`, valid): **1,352** rows
+  - Valid negative **credit notes** (`amount < 0`, retained in Silver): **455** raw rows (**450** non-orphan rows retained in Silver)
+  - Open / unpaid invoices (`paid_at IS NULL`, valid): **1,352** raw rows (**1,335** non-orphan rows retained in Silver)
 - **`expenses`:**
-  - Total raw rows: **6,894** → **6,552** distinct `exp_id` values (**342** extra duplicate/near-duplicate rows)
+  - Total raw rows: **7,191** → **6,552** distinct `exp_id` values (**639** extra duplicate/near-duplicate rows)
 - **`crm_events`:**
   - Total raw rows: **42,507**
   - Skew check: `VIP_CORP_001` accounts for **19,151** events (**45.05%**)
 - **`employee_surveys`:**
-  - Raw submissions (Days 1–14): **760** → **746** distinct `survey_id` values (14 duplicate submissions)
-  - Exploded answer-level DQ issues: **18** out-of-range numeric scores (`-1` or `11`) and **40** blank/`NULL` `written_answer` entries
+  - Raw submissions (Days 1–14): **787** → **746** distinct `survey_id` values (**41** duplicate submissions)
+  - Exploded answer-level DQ issues: **40** raw (**38** after deduplicating by `survey_id`) out-of-range numeric scores (`-1` or `11`, including **4** on `Q01` / `enps_score`) and **63** raw (**62** after deduplicating by `survey_id`) blank/`NULL` `written_answer` entries
+
+### C. Full 200-Day Development Backfill Reference (`2026-01-01` – `2026-07-19`)
+
+Once your pipeline passes all 14-day checks, use these totals to verify your full 200-day Bronze backfill (**1,161** files, **1,516,871** total raw rows):
+
+| Dataset | Partitions / Files (Days 1–200) | Expected Raw Rows | Key Backfill Verification Notes |
+| :--- | ---: | ---: | :--- |
+| `clients` | 1 file | **300** | Full load reference table |
+| `projects` | 1 file | **800** | Full load reference table |
+| `survey_questions` | 1 JSON array | **10** | Full load survey question catalog |
+| `employees` | 200 daily partitions | **240,000** | `1,200` unique employees; `113` terminated by `2026-07-19` (earliest `2026-02-24`); `1,399` SCD Type 2 versions across tracked attributes |
+| `timesheets` | 200 daily partitions | **507,382** | Includes **4,035** post-termination timesheet entries (`work_date >= termination_date`) to quarantine |
+| `fx_rates` | **142** weekday partitions (`2026-01-01` – `2026-07-17`) | **852** | Expands to **1,200** rows (`200 × 6 pairs`) after the 200-day calendar spine |
+| `invoices` | 200 daily partitions | **62,480** | Includes EU/ISO date drift, `PRJ_ORPHAN_*` rows, and valid negative credit notes |
+| `expenses` | 200 daily partitions | **101,491** | Includes exact/near duplicates to deduplicate by `exp_id` |
+| `crm_events` | 200 daily partitions | **601,497** | Includes polymorphic `payload` JSON and heavy `VIP_CORP_001` skew |
+| `employee_surveys` | **16** daily partitions | **2,059** | Two pulse waves: Wave 1 (`2026-01-09` – `2026-01-16`) & Wave 2 (`2026-02-20` – `2026-02-27`) |
+
+*(Note: The **70-day evaluation holdout** from `2026-07-20` to `2026-09-27` delivers 70 daily partitions for `employees`, `timesheets`, `invoices`, `expenses`, and `crm_events`, plus 50 weekday partitions for `fx_rates` (`2026-07-20` – `2026-09-25`), with 0 new `employee_surveys` partitions.)*
 
 ---
 
