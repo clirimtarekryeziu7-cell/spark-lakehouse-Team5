@@ -40,7 +40,24 @@ def run(
         F.col("_batch_date") == batch_date
     )
     print("rows read:", bronze_df.count())
-    
+
+
+    parsed_df = bronze_df.select(
+        "event_id",
+        "client_id",
+        "event_type",
+        F.to_timestamp("timestamp").alias("event_ts"),
+        F.col("payload").alias("payload_raw"),
+        F.get_json_object("payload", "$.latency_ms").cast("int").alias("latency_ms"),
+        F.get_json_object("payload", "$.status_code").cast("int").alias("status_code"),
+        F.get_json_object("payload", "$.severity").alias("severity"),
+        F.get_json_object("payload", "$.arr_delta_eur").cast("double").alias("arr_delta_eur"),
+        "_batch_date",
+        "_ingested_at",
+        "_source_file",
+        "_corrupt_record",
+    )
+    parsed_df.show(5)
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Build silver_crm_events.")
