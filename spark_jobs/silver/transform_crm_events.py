@@ -31,13 +31,16 @@ def run(
     """TODO: Build `silver/silver_crm_events` with documented skew mitigation."""
     from pyspark.sql import functions as F
 
-    df = spark.read.format("delta").load("/opt/workspace/lakehouse/bronze/crm_events")
-    df.select(
-        "client_id",
-        "event_type",
-        F.get_json_object("payload", "$.latency_ms").alias("latency_ms"),
-        F.get_json_object("payload", "$.severity").alias("severity"),
-    ).show(10)
+    from spark_jobs.common.spark_session import get_lakehouse_root, join_path
+
+    lakehouse = get_lakehouse_root(lakehouse_root)
+    bronze_path = join_path(lakehouse, "bronze", "crm_events")
+
+    bronze_df = spark.read.format("delta").load(bronze_path).filter(
+        F.col("_batch_date") == batch_date
+    )
+    print("rows read:", bronze_df.count())
+    
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Build silver_crm_events.")
