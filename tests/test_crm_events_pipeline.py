@@ -47,6 +47,8 @@ def test_silver_crm_events_quarantine_enrichment_audit_and_idempotency(
         _event("EVT-NO-CLIENT", client_id=None),
         _event("EVT-BAD-TYPE", event_type="dance_party"),
         _event("EVT-BAD-TIME", timestamp="not-a-date"),
+        _event("EVT-BAD-PAYLOAD", payload="not-json"),
+        _event("EVT-GOOD-1", timestamp=f"{BATCH_DATE}T09:00:00Z"),  # later copy of GOOD-1
         '{"event_id": "EVT-BROKEN", ',
     ]
     _write(landing / "crm_events" / f"date={BATCH_DATE}" / "part-000.jsonl", "\n".join(lines))
@@ -83,7 +85,13 @@ def test_silver_crm_events_quarantine_enrichment_audit_and_idempotency(
         "missing_client_id",
         "invalid_event_type",
         "invalid_timestamp",
+        "invalid_payload",
+        "duplicate_event_id",
     } <= reasons
+    # The raw value that failed parsing is still there to investigate.
+    assert "not-a-date" in {row["timestamp_raw"] for row in quarantine}
+    # Dedup keeps the earliest copy.
+    assert silver["EVT-GOOD-1"]["event_ts"].minute == 1
 
     audit = {
         row["check_name"]: row
@@ -91,8 +99,11 @@ def test_silver_crm_events_quarantine_enrichment_audit_and_idempotency(
         .filter("table_name = 'silver_crm_events'")
         .collect()
     }
-    assert len(audit) == 3
+    assert len(audit) == 6
     assert {row["run_id"] for row in audit.values()} == {"test-run-2"}
     assert audit["not_null_client_name"]["status"] == "WARN"
     assert audit["not_null_client_name"]["failed_count"] == 1
     assert audit["not_null_event_id"]["status"] == "PASS"
+    assert audit["unique_event_id"]["status"] == "PASS"
+    assert audit["row_reconciliation"]["status"] == "PASS"
+    assert audit["quarantine_ratio"]["status"] == "WARN"
