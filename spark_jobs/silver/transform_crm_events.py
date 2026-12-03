@@ -83,6 +83,18 @@ def run(
     print("after join:", enriched_df.count())
     enriched_df.select("client_id", "client_name", "tier", "event_type").show(5)
 
+
+    silver_path = join_path(lakehouse, "silver", "silver_crm_events")
+    quarantine_path = join_path(lakehouse, "silver_quarantine", "crm_events")
+
+    for table_df, path in ((enriched_df, silver_path), (quarantine_df, quarantine_path)):
+        table_df.write.format("delta").mode("overwrite").option(
+            "replaceWhere", f"_batch_date = '{batch_date}'"
+        ).partitionBy("_batch_date").save(path)
+
+    saved_df = spark.read.format("delta").load(silver_path)
+    print("saved for this date:", saved_df.filter(F.col("_batch_date") == batch_date).count())
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Build silver_crm_events.")
     parser.add_argument("--batch-date", required=True, help="Logical batch date (YYYY-MM-DD).")
