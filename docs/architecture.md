@@ -65,12 +65,23 @@ quarantine it).
 | :--- | :--- | :--- | :--- | :--- |
 | `silver_clients` | `transform_clients.py` (reference job) | Full overwrite | `client_id, client_name, tier` | `client_id`: latest `_ingested_at`, then `client_name` |
 | `silver_projects` | `transform_projects.py` | Full overwrite | `project_id, client_id, budget_eur (double), status` | `project_id`: latest `_ingested_at`, highest `budget_eur`, then `client_id`, `status` |
-| `silver_crm_events` | `transform_crm_events.py` | `replaceWhere` on `_batch_date` | `event_id, client_id, client_name, client_tier, event_type, event_ts, event_date, payload_raw` and typed payload columns | `event_id` within the batch: earliest `event_ts`, then `client_id`, `event_type`, `payload_raw`, `_source_file` |
+| `silver_crm_events` | `transform_crm_events.py` | `replaceWhere` on `_batch_date` | `event_id, client_id, client_name, client_tier, event_type, event_ts, event_date, payload_raw` and typed payload columns | `event_id` within the batch: earliest `event_ts`, then `client_id`, `event_type`, `payload_raw`, `_source_file`, `timestamp_raw` |
 
 Payload columns by `event_type` (NULL for other types): `api_call` → `endpoint, status_code, latency_ms, region`;
 `support_ticket` → `ticket_id, severity, module, sla_hours`; `page_view` → `path, referrer, duration_sec, device`;
 `meeting_logged` → `meeting_type, attendees_count, outcome, next_step_days`;
 `contract_renewal` → `opportunity_id, stage, arr_delta_eur, probability`.
+
+**Unknown clients (one rule for both CRM tables):** a row whose `client_id` is not in `silver_clients` goes to
+quarantine with `unknown_client_id`, in `silver_projects` and in `silver_crm_events` alike. So every Silver row has a
+client and `gold_client_engagement` never has to handle a missing `client_tier`. Nothing is lost. The cost: if the
+client dimension lags behind the events (or the client row is itself quarantined), those events stay out of Silver
+until the dimension is fixed and the `batch_date` is re-run.
+
+**Badly typed payload values:** a numeric attribute that cannot be typed (integer fields accept whole numbers only)
+becomes NULL and is counted by `payload_field_types` (WARN). A payload that lacks, or leaves blank, a field of its own
+`event_type` (the lists above) is counted by `payload_required_fields` (WARN). In both cases the event stays in Silver
+and `payload_raw` keeps the original.
 
 `event_id` dedup does not look across batches. `run_crm_range.py` runs the three CRM Silver jobs over a date range in
 one SparkSession.
@@ -144,7 +155,7 @@ With broadcast joins and AQE disabled, Spark runs a Sort-Merge Join that shuffle
 | :--- | :---: | :---: |
 | **Strategy / Config** | Sort-Merge Join; `spark.sql.autoBroadcastJoinThreshold=-1`, `spark.sql.adaptive.enabled=false` | `F.broadcast(silver_clients)`; AQE at default |
 | **Stage Duration** | ≈2.0 s (event scan + shuffle write 1.5 s, then join 0.5 s) | ≈1.1 s (single scan + join stage) |
-| **Action Wall-Clock** | 7.5 s | 5.2 s |
+| **Action Wall-Clock** (job console output) | 7.5 s | 5.2 s |
 | **Records per Task, Max vs. Median** | 310,869 vs. 39,794 (**7.8x**) | 86,626 vs. 84,321 (**1.03x**) |
 | **Max Task Duration vs. Median** | 220 ms vs. 62 ms (3.5x) | 619 ms vs. 198 ms (3.1x) |
 | **Max Shuffle Read Size per Task** | 14.5 MiB (median 1.9 MiB) | 0 (events are not shuffled) |
@@ -152,6 +163,12 @@ With broadcast joins and AQE disabled, Spark runs a Sort-Merge Join that shuffle
 
 The compared stages differ in what they read: the baseline join stage reads shuffle data, while the broadcast stage reads
 the Landing files directly, so its tasks do more work each.
+
+Sources: records, shuffle sizes and task durations are in the two task-metric screenshots below; stage durations are in
+the two stage-list screenshots (the millisecond values behind them, and the zero spill, come from the History Server
+REST API, `/api/v1/applications/<app-id>/stages`, apps `app-20261203133443-0023` and `app-20261203133501-0024`). The
+wall-clock row is the `RESULT` line the benchmark printed and is not visible in any screenshot. The benchmark was run
+before unknown clients were moved to quarantine; it measures the join itself, which that change does not alter.
 
 **Limits of this measurement.** Each strategy was run once, and at this data size the absolute times are a few seconds, so
 treat the timing difference as indicative. The robust result is the record distribution and the removal of the event
@@ -170,6 +187,12 @@ Gold aggregation).
 
 ![Broadcast Join task metrics](images/crm_skew_broadcast.png)
 
+**Stage lists (durations):** baseline stages 7 and 8, broadcast stage 5.
+
+![Baseline stage list](images/crm_skew_baseline_stages.jpg)
+
+![Broadcast stage list](images/crm_skew_broadcast_stages.jpg)
+
 ---
 
 ## 6. Data Quality & Quarantine Architecture
@@ -184,12 +207,14 @@ Gold aggregation).
 | Bronze | `clients`, `projects`, `survey_questions` | `non_empty_partition` | `ERROR` | Snapshot has > 0 rows | Fail `dq_bronze_gate` |
 | Bronze | all 10 tables (`employee_surveys` only gets this one) | `row_count` | `INFO` | Always `PASS`; `total_count` = rows in the batch (feeds dashboard view 4) | Log only |
 | Silver | `silver_clients` | `not_null_client_id` | `ERROR` | `client_id IS NOT NULL` (Reference sample) | Fail task |
-| Silver | `silver_crm_events` | `not_null_event_id`, `not_null_client_id`, `unique_event_id` | `ERROR` | Keys are non-null and unique in the cleansed batch | Fail task before Silver is written |
+| Silver | `silver_crm_events` | `not_null_event_id`, `not_null_client_id`, `not_null_client_name`, `unique_event_id` | `ERROR` | Keys are non-null and unique, and every event has its client, in the cleansed batch | Fail task before Silver is written |
 | Silver | `silver_projects` | `not_null_project_id`, `unique_project_id` | `ERROR` | Key is non-null and unique | Fail task before Silver is written |
 | Silver | `silver_crm_events`, `silver_projects` | `row_reconciliation` | `ERROR` | Bronze rows = Silver rows + quarantined rows | Fail task before Silver is written |
 | Silver | `silver_crm_events`, `silver_projects` | `quarantine_ratio` | `WARN` | More than 8% of the batch quarantined (§4.3) | Log |
-| Silver | `silver_crm_events` | `not_null_client_name` | `WARN` | Every event finds its client (orphan check) | Log; row stays in Silver with null client attributes |
-| Silver | `silver_crm_events` | quarantine routing | – | `malformed_record`, `missing_event_id`, `missing_client_id`, `invalid_timestamp`, `invalid_event_type`, `invalid_payload`, `duplicate_event_id` | Row goes to `silver_quarantine/crm_events` with `dq_reasons` |
+| Silver | `silver_crm_events` | `unknown_client_id` | `WARN` | Count of events whose `client_id` is not in `silver_clients` (orphan check) | Log; row goes to quarantine |
+| Silver | `silver_crm_events` | `payload_field_types` | `WARN` | Count of Silver rows with a numeric payload value that could not be typed | Log; value is NULL, row stays in Silver |
+| Silver | `silver_crm_events` | `payload_required_fields` | `WARN` | Count of Silver rows missing a payload field of their own `event_type` | Log; row stays in Silver |
+| Silver | `silver_crm_events` | quarantine routing | – | `malformed_record`, `missing_event_id`, `missing_client_id`, `invalid_timestamp`, `invalid_event_type`, `invalid_payload`, `unknown_client_id`, `duplicate_event_id` | Row goes to `silver_quarantine/crm_events` with `dq_reasons` |
 | Silver | `silver_projects` | quarantine routing | – | `malformed_record`, `missing_project_id`, `missing_client_id`, `unknown_client_id`, `invalid_budget` (missing or ≤ 0), `invalid_status`, `duplicate_project_id` | Row goes to `silver_quarantine/projects` with `dq_reasons` |
 | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> |
 
