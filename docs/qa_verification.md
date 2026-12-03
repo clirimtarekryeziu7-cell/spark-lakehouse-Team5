@@ -15,7 +15,7 @@
 | HR | `silver_employees_scd2`, `silver_timesheets` (+ quarantine) | Hnin | Not started |
 | eNPS | `silver_survey_responses`, `silver_survey_answers` (+ quarantine) | Hnin | Not started |
 | Finance | `silver_fx_rates_daily`, `silver_invoices`, `silver_expenses` | Cli | |
-| CRM | `silver_clients`, `silver_crm_events` + skew evidence | Li | |
+| CRM | `silver_clients`, `silver_projects`, `silver_crm_events` + skew evidence | Li | Done — verified on 14-day slice and 200 days |
 | Gold | `gold_hr_enps_analytics`, `gold_employee_churn_features` (+ `gold_hr_attrition`, `gold_survey_comments`) | Hnin | Not started |
 | Gold | `gold_project_profitability` | _TBD_ | |
 | Gold | `gold_department_finance` | _TBD_ | |
@@ -147,7 +147,58 @@ _Not started._ To record: 746 responses, 18 quarantined answers, 40 blank commen
 _Owner to fill._
 
 ## 5. CRM (Li)
-_Owner to fill._
+
+Measured 2026-12-03 on the Docker cluster.
+
+### 5.1 14-day reconciliation (`2026-01-01` – `2026-01-14`)
+
+`run_crm_range.py --start-date 2026-01-01 --end-date 2026-01-14` on the real Bronze.
+
+| Check | Expected (SANITY_CHECKS) | Result |
+| :--- | ---: | :---: |
+| `silver_clients` rows | 300 | 300 ✅ |
+| `silver_projects` rows / quarantined | 800 / – | 800 / 0 ✅ |
+| `silver_crm_events` rows / quarantined | 42,507 raw | 42,507 / 0 ✅ |
+| Distinct `event_id` | – | 42,507 ✅ |
+| `VIP_CORP_001` events | 19,151 (45.05%) | 19,151 (45.05%) ✅ |
+| Events without a matching client | – | 0 |
+
+Typed payload columns are filled for every row of their event type (checked: `latency_ms` 12,011 `api_call`,
+`severity` 6,808 `support_ticket`, `arr_delta_eur` 4,176 `contract_renewal`, `path` 14,563 `page_view`,
+`meeting_type` 4,949 `meeting_logged`) and NULL for the other types.
+
+DQ audit: `silver_crm_events` 84 rows over 14 days (6 per day), `silver_projects` 4, all PASS.
+
+**Idempotency:** re-ran `silver_crm_events` for `2026-01-05`; the table totals, per-type counts and audit row counts
+were unchanged.
+
+### 5.2 200-day check (`2026-01-01` – `2026-07-19`)
+
+CRM Bronze and Silver built into an isolated root (`lakehouse/_verify_crm200`), one SparkSession.
+
+| Check | Expected (SANITY_CHECKS §1.C) | Result |
+| :--- | ---: | :---: |
+| `crm_events` Bronze → Silver / quarantined | 601,497 | 601,497 / 0 ✅ |
+| Distinct `event_id` | – | 601,497 |
+| `VIP_CORP_001` share | ~45% | 270,855 (45.03%) ✅ |
+| Events without a matching client | – | 0 |
+| Silver DQ audit rows not PASS | – | 0 of 1,205 |
+
+### 5.3 Tests
+
+| Test | Covers |
+| :--- | :--- |
+| `tests/test_crm_events_pipeline.py` | Payload typing, client join, orphan WARN, quarantine reasons (malformed, missing client, bad type / timestamp / payload, duplicate `event_id`), raw timestamp kept, no row lost, audit rows, re-run idempotency |
+| `tests/test_silver_projects.py` | Typing, quarantine reasons (unknown client, bad budget / status, missing id, duplicate), audit rows, re-run idempotency |
+
+### 5.4 Skew evidence
+Method, before/after metrics, limits and Spark UI screenshots: [`architecture.md` §5](./architecture.md).
+
+### 5.5 Notes
+- The new `silver_crm_events` schema differs from an earlier local prototype; an existing table with the old schema has
+  to be removed or moved aside before the first run.
+- `silver_projects` is now available; consumers that read `bronze/projects` can switch to it.
+- Not covered here: `gold_client_engagement`, CRM reporting view and DAG wiring.
 
 ## 6. Gold, Orchestration & Reporting
 _Owners to fill._
