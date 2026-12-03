@@ -6,10 +6,12 @@ Reference: docs/STUDENT_ASSIGNMENT.md (Sections 3.4, 4.2.B.3) and docs/SANITY_CH
 """
 
 import argparse
+import uuid
 
 from pyspark.sql import DataFrame, Window
 from pyspark.sql import functions as F
 
+from dq.framework import check_not_null, enforce_dq_gate, write_audit_results
 from spark_jobs.common.io import replace_partition, validate_batch_date
 from spark_jobs.common.spark_session import get_lakehouse_root, get_spark_session, join_path
 
@@ -18,15 +20,22 @@ FX_RATES_SILVER = "silver_fx_rates_daily"
 
 def build_fx_rates_daily(bronze: DataFrame, batch_date: str) -> DataFrame:
     as_of = F.to_date(F.lit(batch_date))
+    rates = bronze.select(
+        F.to_date("rate_date").alias("calendar_date"),
+        F.col("currency_from"),
+        F.col("currency_to"),
+        F.col("rate").cast("double").alias("rate_raw"),
+        F.col("_ingested_at"),
+        F.col("_source_file"),
+    ).where(F.col("calendar_date") <= as_of)
+
+    latest_first = Window.partitionBy("calendar_date", "currency_from", "currency_to").orderBy(
+        F.col("_ingested_at").desc(), F.col("_source_file").desc()
+    )
     rates = (
-        bronze.select(
-            F.to_date("rate_date").alias("calendar_date"),
-            F.col("currency_from"),
-            F.col("currency_to"),
-            F.col("rate").cast("double").alias("rate_raw"),
-        )
-        .where(F.col("calendar_date") <= as_of)
-        .dropDuplicates(["calendar_date", "currency_from", "currency_to"])
+        rates.withColumn("_rn", F.row_number().over(latest_first))
+        .where(F.col("_rn") == 1)
+        .drop("_rn", "_ingested_at", "_source_file")
     )
 
     start = rates.agg(F.min("calendar_date")).first()[0]
@@ -82,9 +91,22 @@ def build_fx_rates_daily(bronze: DataFrame, batch_date: str) -> DataFrame:
 def run(spark, batch_date, lakehouse_root=None, run_id=None):
     validate_batch_date(batch_date)
     root = lakehouse_root or get_lakehouse_root()
+    run_id = run_id or str(uuid.uuid4())
     bronze = spark.read.format("delta").load(join_path(root, "bronze", "fx_rates"))
     out = build_fx_rates_daily(bronze, batch_date)
     replace_partition(spark, out, join_path(root, "silver", FX_RATES_SILVER), batch_date)
+    results = [
+        check_not_null(
+            out,
+            "rate",
+            run_id=run_id,
+            batch_date=batch_date,
+            layer="silver",
+            table_name=FX_RATES_SILVER,
+        )
+    ]
+    write_audit_results(spark, results, join_path(root, "dq", "dq_audit_results"))
+    enforce_dq_gate(results)
     print(f"silver_fx_rates_daily {batch_date}: {out.count()} rows")
 
 
