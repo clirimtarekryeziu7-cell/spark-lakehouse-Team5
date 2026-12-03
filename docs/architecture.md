@@ -114,12 +114,14 @@ Job: `spark_jobs/silver/transform_employees_scd2.py` (owner: Hnin). Output: `lak
   is one version change.
 - **Untracked attributes** (`full_name`, `seniority_level`, `work_mode`, `distance_km`, `manager_id`, `hire_date`,
   `last_promotion_date`) are taken from the first snapshot of each version. None of them changed in the 200-day data.
+  If one changes while no tracked attribute does, the history keeps the old value; the `untracked_attribute_changed`
+  WARN check (§6) counts those snapshots so a holdout change is visible.
 - **Build strategy:** full recompute from all `bronze/employees` snapshots, then overwrite (≈1,200 employees × ≤270
   days). The result depends only on Bronze content, so re-running any `batch_date`, in any order, gives an identical
   table, and backfills need no MERGE logic.
 - **Validation before history:** snapshot rows with a malformed record, NULL `emp_id`, bad `snapshot_date` (or one
   that differs from `_batch_date`), out-of-domain `department` / `seniority_level` / `work_mode` / `churn_type`,
-  NULL `role`, non-numeric or ≤ 0 `hourly_rate_eur`, NULL or unparseable `hire_date`, unparseable
+  NULL `role`, non-numeric or ≤ 0 `hourly_rate_eur`, non-numeric or negative `distance_km`, NULL or unparseable `hire_date`, unparseable
   `last_promotion_date` / `termination_date`, or inconsistent termination fields (inactive without
   `termination_date` / `churn_type`, or active with them) go to `silver_quarantine/employees` with `dq_reasons`,
   partitioned by `_batch_date`. They are left out of the history, so the employee's previous version stays open
@@ -238,6 +240,9 @@ Gold aggregation).
 
 <!-- TODO: List all Hard (`severity = ERROR`) and Soft (`severity = WARN`) checks implemented across Bronze, Silver, and Gold, along with quarantine routing rules and threshold justifications. -->
 
+`table_name` in `dq_audit_results` is the output table's name for every check a job writes, quarantine checks
+included (e.g. `silver_timesheets`, not `timesheets`), so the DQ dashboard shows one row per table.
+
 | Layer | Table | Check Name | Severity | Rule / Threshold | Action on Failure |
 | :--- | :--- | :--- | :---: | :--- | :--- |
 | Bronze | `employees`, `timesheets`, `invoices`, `expenses`, `crm_events` | `non_empty_partition` | `ERROR` | `_batch_date` partition has > 0 rows | Fail `dq_bronze_gate` |
@@ -261,14 +266,15 @@ Gold aggregation).
 | Silver | `silver_employees_scd2` | `scd2_no_overlaps` | `ERROR` | Per `emp_id`: `valid_from <= valid_to` and next `valid_from > valid_to` | Fail task; table not overwritten |
 | Silver | `silver_employees_scd2` | `scd2_single_current` | `ERROR` | Exactly one `is_current = true` per `emp_id`, and `is_current` ⇔ `valid_to = 9999-12-31` | Fail task; table not overwritten |
 | Silver | `silver_employees_scd2` | `row_count` | `INFO` | Versions in the table | Log only |
-| Silver | `employees` (quarantine) | `quarantine_ratio` | `WARN` | Quarantined snapshot rows in the batch > 8% | Log; rows in `silver_quarantine/employees` |
+| Silver | `silver_employees_scd2` | `quarantine_ratio` | `WARN` | Quarantined snapshot rows in the batch > 8% | Log; rows in `silver_quarantine/employees` |
+| Silver | `silver_employees_scd2` | `untracked_attribute_changed` | `WARN` | Valid snapshots in the batch where an untracked attribute (§3) changed vs. the employee's previous valid snapshot while no tracked attribute did > 0 | Log (the history keeps the old value) |
 | Silver | `silver_timesheets` | `row_reconciliation` | `ERROR` | Rows out of dedup + validation = Bronze rows in the batch (no join multiplied or lost rows) | Fail task; partition not replaced |
 | Silver | `silver_timesheets` | `expected_schema`, `not_null_ts_id`, `unique_ts_id` | `ERROR` | Schema = `SILVER_TIMESHEETS_SCHEMA`; `ts_id` not NULL and unique in the batch (guards against regressions in the dedup logic) | Fail task; partition not replaced |
 | Silver | `silver_timesheets` | `row_count` | `INFO` | Valid rows in the batch | Log only |
 | Silver | `silver_timesheets` | `cross_batch_duplicate_ts_id` | `WARN` | Valid `ts_id`s already in another Silver batch > 0 | Log (per-batch dedup assumption broken) |
-| Silver | `timesheets` (quarantine) | `quarantine_ratio` | `WARN` | Rule violations ÷ deduplicated rows > 8% (duplicates excluded) | Log; rows in `silver_quarantine/timesheets` with `dq_reasons`: `missing_project_id`, `non_positive_hours`, `hours_exceed_24`, `post_termination_entry`, `unknown_emp_id`, `unknown_project_id`, `missing_*` |
-| Silver | `timesheets` | `duplicate_rate` | `WARN` | Extra `ts_id` copies ÷ raw rows > 5% | Log; copies in quarantine as `duplicate_ts_id` |
-| Silver | `timesheets` | `zombie_timesheets` | `WARN` | Any kept entry with `work_date >=` the employee's earliest `termination_date` in `silver_employees_scd2` (not only the version valid on `work_date`, so a quarantined or backdated termination snapshot is still caught; assumes no rehires) | Log; rows quarantined as `post_termination_entry` |
+| Silver | `silver_timesheets` | `quarantine_ratio` | `WARN` | Rule violations ÷ deduplicated rows > 8% (duplicates excluded) | Log; rows in `silver_quarantine/timesheets` with `dq_reasons`: `missing_project_id`, `non_positive_hours`, `hours_exceed_24`, `post_termination_entry`, `unknown_emp_id`, `unknown_project_id`, `missing_*` |
+| Silver | `silver_timesheets` | `duplicate_rate` | `WARN` | Extra `ts_id` copies ÷ raw rows > 5% | Log; copies in quarantine as `duplicate_ts_id` |
+| Silver | `silver_timesheets` | `zombie_timesheets` | `WARN` | Any kept entry with `work_date >=` the employee's earliest `termination_date` in `silver_employees_scd2` (not only the version valid on `work_date`, so a quarantined or backdated termination snapshot is still caught; assumes no rehires) | Log; rows quarantined as `post_termination_entry` |
 | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> |
 
 ---
