@@ -95,28 +95,64 @@ quarantine it).
 
 `VIP_CORP_001` accounts for roughly **45%** of all `crm_events` rows, causing severe skew during distributed joins/aggregations against `silver_clients`.
 
-<!-- TODO: Document:
-1. Baseline skewed run behavior (what went wrong / long tail task durations).
-2. Skew mitigation technique implemented (e.g., Broadcast Join, Spark AQE skew join, or Key Salting — explain why and include Spark configs/salting factor).
-3. Before vs. After metrics from the Spark UI / Spark History Server (`http://localhost:18080`).
-4. Embed or link Spark UI screenshots saved under `docs/images/` (do not commit huge binaries if avoidable; keep compressed PNGs small).
--->
+### Method
+
+[`benchmark_crm_skew.py`](../spark_jobs/silver/benchmark_crm_skew.py) joins every `crm_events` Landing partition
+(200 days, 601,497 events) to `silver_clients` (300 rows) on `client_id`, as a left join, and writes to Spark's `noop`
+sink, so no Lakehouse table is touched. It runs on the Docker cluster with 8 shuffle partitions.
+
+```bash
+/opt/spark/bin/spark-submit --master spark://spark-master:7077 \
+  /opt/workspace/spark_jobs/silver/benchmark_crm_skew.py --strategy baseline    # then: --strategy broadcast
+```
+
+### Baseline behaviour
+
+With broadcast joins and AQE disabled, Spark runs a Sort-Merge Join that shuffles both sides by `client_id`. All
+`VIP_CORP_001` rows hash to the same partition, so one of the 8 join tasks read **310,869 of 601,797 shuffle records
+(51.7%)**, 7.8x the median task. The shuffle total is the 601,497 events plus the 300 client rows.
+
+### Mitigation: Broadcast Join
+
+`transform_crm_events.py` wraps the client dimension in `F.broadcast(...)`. Every executor receives a full copy of the
+300-row table, so the events are joined where they are read and are never repartitioned by the skewed key.
+
+- **Why not AQE skew join:** its default size threshold for a skewed partition (256 MB) is far above the 14.5 MiB
+  partition seen here, so it would not split it.
+- **Why not key salting:** it adds a salt column and replicates the dimension, which is unnecessary when the whole
+  dimension is small enough to broadcast.
 
 ### Before vs. After Skew Mitigation Metrics
 
-| Metric | Unoptimized (Skewed Shuffle Join) | Optimized (Your Strategy) |
+| Metric | Unoptimized (Skewed Shuffle Join) | Optimized (Broadcast Join) |
 | :--- | :---: | :---: |
-| **Strategy / Config** | Sort-Merge Join (default) | <!-- TODO --> |
-| **Stage Duration** | <!-- TODO --> | <!-- TODO --> |
-| **Max Task Duration vs. Median** | <!-- TODO --> | <!-- TODO --> |
-| **Max Shuffle Read Size per Task** | <!-- TODO --> | <!-- TODO --> |
-| **Spill (Memory / Disk)** | <!-- TODO --> | <!-- TODO --> |
+| **Strategy / Config** | Sort-Merge Join; `spark.sql.autoBroadcastJoinThreshold=-1`, `spark.sql.adaptive.enabled=false` | `F.broadcast(silver_clients)`; AQE at default |
+| **Stage Duration** | ≈2.0 s (event scan + shuffle write 1.5 s, then join 0.5 s) | ≈1.1 s (single scan + join stage) |
+| **Action Wall-Clock** | 7.5 s | 5.2 s |
+| **Records per Task, Max vs. Median** | 310,869 vs. 39,794 (**7.8x**) | 86,626 vs. 84,321 (**1.03x**) |
+| **Max Task Duration vs. Median** | 220 ms vs. 62 ms (3.5x) | 619 ms vs. 198 ms (3.1x) |
+| **Max Shuffle Read Size per Task** | 14.5 MiB (median 1.9 MiB) | 0 (events are not shuffled) |
+| **Spill (Memory / Disk)** | 0 / 0 | 0 / 0 |
+
+The compared stages differ in what they read: the baseline join stage reads shuffle data, while the broadcast stage reads
+the Landing files directly, so its tasks do more work each.
+
+**Limits of this measurement.** Each strategy was run once, and at this data size the absolute times are a few seconds, so
+treat the timing difference as indicative. The robust result is the record distribution and the removal of the event
+shuffle. The task-duration ratio barely changed: in the broadcast run the record counts are balanced, so its slower tasks
+are not explained by data volume (we suspect start-up overhead but did not verify it). Broadcasting also only helps while
+the dimension fits in memory, and it does not remove skew from later wide operations keyed on `client_id` (for example a
+Gold aggregation).
 
 ### Spark UI Screenshots
 
-<!-- TODO: Add screenshots showing stage task summary / event timeline before and after optimization. -->
-- **Baseline (Skewed):** `<!-- TODO: add screenshot link -->`
-- **Optimized:** `<!-- TODO: add screenshot link -->`
+**Baseline (skewed), join stage:**
+
+![Baseline Sort-Merge Join task metrics](images/crm_skew_baseline.png)
+
+**Optimized (broadcast), scan + join stage:**
+
+![Broadcast Join task metrics](images/crm_skew_broadcast.png)
 
 ---
 
@@ -132,6 +168,9 @@ quarantine it).
 | Bronze | `clients`, `projects`, `survey_questions` | `non_empty_partition` | `ERROR` | Snapshot has > 0 rows | Fail `dq_bronze_gate` |
 | Bronze | all 10 tables (`employee_surveys` only gets this one) | `row_count` | `INFO` | Always `PASS`; `total_count` = rows in the batch (feeds dashboard view 4) | Log only |
 | Silver | `silver_clients` | `not_null_client_id` | `ERROR` | `client_id IS NOT NULL` (Reference sample) | Fail task |
+| Silver | `silver_crm_events` | `not_null_event_id`, `not_null_client_id` | `ERROR` | Keys are non-null in the cleansed table | Fail task |
+| Silver | `silver_crm_events` | `not_null_client_name` | `WARN` | Every event finds its client (orphan check) | Log; row stays in Silver with null client attributes |
+| Silver | `silver_crm_events` | quarantine routing | – | Malformed record, missing `event_id` / `client_id`, unparseable `timestamp`, or unknown `event_type` | Row goes to `silver_quarantine/crm_events` with `dq_reasons` |
 | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> |
 
 ---
