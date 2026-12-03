@@ -140,7 +140,7 @@ def test_dedup_and_quarantine_rules(spark, lakehouse: Path) -> None:
     assert len(valid) + len(q) == len(TIMESHEETS[D1])
 
 
-def test_post_termination_entries_use_point_in_time_version(spark, lakehouse: Path) -> None:
+def test_post_termination_uses_earliest_termination_date(spark, lakehouse: Path) -> None:
     for d in (D1, D2, D3):
         _run(spark, lakehouse, d)
     valid = {r.ts_id for r in _load(spark, lakehouse, "silver", "silver_timesheets").collect()}
@@ -159,9 +159,13 @@ def test_post_termination_entries_use_point_in_time_version(spark, lakehouse: Pa
 def test_audit_checks_and_gate(spark, lakehouse: Path) -> None:
     for d in (D1, D2, D3):
         _run(spark, lakehouse, d)
-    audit = _load(spark, lakehouse, "dq", "dq_audit_results").filter(
-        F.col("table_name").isin("silver_timesheets", "timesheets")
-    )
+    audit = _load(spark, lakehouse, "dq", "dq_audit_results")
+    # One table name for every check of this job, so the DQ dashboard shows a single table.
+    assert {r.table_name for r in audit.select("table_name").distinct().collect()} >= {
+        "silver_timesheets"
+    }
+    assert "timesheets" not in {r.table_name for r in audit.select("table_name").collect()}
+    audit = audit.filter(F.col("table_name") == "silver_timesheets")
     by_day = {}
     for r in audit.collect():
         by_day.setdefault(r.batch_date.isoformat(), {})[r.check_name] = r

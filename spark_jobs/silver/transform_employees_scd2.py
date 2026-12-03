@@ -19,7 +19,8 @@ Design (documented in `docs/architecture.md` §3):
   version (`is_current = true`). Point-in-time join:
   `ts.work_date BETWEEN emp.valid_from AND emp.valid_to`.
 - Untracked attributes (`seniority_level`, `work_mode`, ...) are taken from the first snapshot
-  of each version.
+  of each version. If one changes while the tracked attributes don't, the change is not kept;
+  the `untracked_attribute_changed` WARN check counts those snapshots.
 """
 
 from __future__ import annotations
@@ -43,6 +44,7 @@ from pyspark.sql.types import (
 from dq.checks import (
     check_expected_schema,
     check_quarantine_ratio,
+    check_rate,
     check_scd2_no_overlaps,
     check_scd2_single_current,
     check_unique_key,
@@ -174,7 +176,10 @@ def validate_snapshots(bronze_df: DataFrame) -> DataFrame:
             F.lit("invalid_work_mode"),
         ),
         F.when(F.col("_rate").isNull() | (F.col("_rate") <= 0), F.lit("invalid_hourly_rate")),
-        F.when(_bad_value("distance_km", F.col("_distance")), F.lit("invalid_distance_km")),
+        F.when(
+            _bad_value("distance_km", F.col("_distance")) | (F.col("_distance") < 0),
+            F.lit("invalid_distance_km"),
+        ),
         F.when(F.col("_active").isNull(), F.lit("invalid_is_active")),
         F.when(F.col("_hire_date").isNull(), F.lit("invalid_hire_date")),
         F.when(
@@ -238,6 +243,33 @@ def validate_snapshots(bronze_df: DataFrame) -> DataFrame:
             ).otherwise(F.col("dq_reasons")),
         )
         .drop("_is_valid", "_dup_rank")
+    )
+
+
+def untracked_changes(valid_df: DataFrame) -> DataFrame:
+    """Valid snapshots where an untracked attribute changed but no tracked attribute did.
+
+    The history doesn't keep such a change: the version keeps the untracked values of its
+    first snapshot. Compared with the employee's previous valid snapshot, over all dates.
+    """
+    untracked = F.struct(
+        F.col("full_name"),
+        F.col("seniority_level"),
+        F.col("work_mode"),
+        F.col("_distance").alias("distance_km"),
+        F.col("manager_id"),
+        F.col("_hire_date").alias("hire_date"),
+        F.col("_last_promotion_date").alias("last_promotion_date"),
+    )
+    by_emp = Window.partitionBy("emp_id").orderBy("_snapshot_date")
+    return (
+        valid_df.withColumn("_untracked_hash", F.sha2(F.to_json(untracked), 256))
+        .withColumn("_prev_untracked", F.lag("_untracked_hash").over(by_emp))
+        .withColumn("_prev_tracked", F.lag("_attr_hash").over(by_emp))
+        .filter(
+            (F.col("_prev_untracked") != F.col("_untracked_hash"))
+            & (F.col("_prev_tracked") == F.col("_attr_hash"))
+        )
     )
 
 
@@ -321,6 +353,11 @@ def run(
         batch_rows = evaluated.filter(F.col(BATCH_DATE_COL) == F.to_date(F.lit(batch_date)))
         batch_total = batch_rows.count()
         quarantine_count = batch_rows.filter(F.size("dq_reasons") > 0).count()
+        lost_changes = (
+            untracked_changes(evaluated.filter(F.size("dq_reasons") == 0))
+            .filter(F.col(BATCH_DATE_COL) == F.to_date(F.lit(batch_date)))
+            .count()
+        )
 
         common = dict(run_id=resolved_run_id, batch_date=batch_date, layer="silver")
         results = [
@@ -335,7 +372,14 @@ def run(
             check_quarantine_ratio(
                 batch_total - quarantine_count,
                 quarantine_count,
-                table_name="employees",
+                table_name=TABLE_NAME,
+                **common,
+            ),
+            check_rate(
+                lost_changes,
+                batch_total - quarantine_count,
+                check_name="untracked_attribute_changed",
+                table_name=TABLE_NAME,
                 **common,
             ),
         ]
