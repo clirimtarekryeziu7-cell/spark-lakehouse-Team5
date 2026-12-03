@@ -37,3 +37,12 @@ def test_no_null_rates_for_any_pair(spark):
     out = build_fx_rates_daily(bronze, "2026-01-03").collect()
     assert len(out) == 2
     assert all(row["rate"] is not None for row in out)
+
+
+def test_rerun_gives_same_rows(spark):
+    bronze = spark.createDataFrame(
+        [Row(rate_date="2026-01-02", currency_from="EUR", currency_to="USD", rate="1.10")]
+    )
+    first = build_fx_rates_daily(bronze, "2026-01-03").collect()
+    second = build_fx_rates_daily(bronze, "2026-01-03").collect()
+    assert first == second
