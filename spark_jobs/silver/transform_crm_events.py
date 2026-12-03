@@ -95,6 +95,22 @@ def run(
     saved_df = spark.read.format("delta").load(silver_path)
     print("saved for this date:", saved_df.filter(F.col("_batch_date") == batch_date).count())
 
+    from dq.framework import check_not_null, enforce_dq_gate, write_audit_results
+
+    info = {
+        "run_id": run_id or f"manual-{batch_date}",
+        "batch_date": batch_date,
+        "layer": "silver",
+        "table_name": "silver_crm_events",
+    }
+    results = [
+        check_not_null(enriched_df, "event_id", severity="ERROR", **info),
+        check_not_null(enriched_df, "client_id", severity="ERROR", **info),
+        check_not_null(enriched_df, "client_name", severity="WARN", **info),
+    ]
+    write_audit_results(spark, results, join_path(lakehouse, "dq", "dq_audit_results"))
+    enforce_dq_gate(results)
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Build silver_crm_events.")
     parser.add_argument("--batch-date", required=True, help="Logical batch date (YYYY-MM-DD).")
