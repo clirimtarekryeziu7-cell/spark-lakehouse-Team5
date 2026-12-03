@@ -259,11 +259,49 @@ def test_output_schema_and_audit_rows(spark, four_days: Path) -> None:
         "scd2_single_current",
         "row_count",
         "quarantine_ratio",
+        "untracked_attribute_changed",
     }
+    assert {r.table_name for r in checks.values()} == {"silver_employees_scd2"}
     ratio = checks["quarantine_ratio"]
     assert (ratio.failed_count, ratio.total_count) == (2, 8)  # bad dept + duplicate copy
     assert ratio.status == "WARN"  # 25% > 8%
-    assert all(r.status == "PASS" for n, r in checks.items() if n != "quarantine_ratio")
+    assert checks["untracked_attribute_changed"].status == "WARN"  # E5's work_mode on D2
+    soft = {"quarantine_ratio", "untracked_attribute_changed"}
+    assert all(r.status == "PASS" for n, r in checks.items() if n not in soft)
+
+
+def test_negative_distance_quarantined_and_untracked_change_warned(spark, tmp_path: Path) -> None:
+    lakehouse = tmp_path / "lakehouse"
+    days = {
+        D1: [emp("E1", D1), emp("E2", D1), emp("E3", D1, distance_km="-2.0")],
+        # E1: untracked change only (lost by the history) -> counted.
+        # E2: untracked change together with a tracked one (new version keeps it) -> not counted.
+        D2: [
+            emp("E1", D2, work_mode="Remote"),
+            emp("E2", D2, work_mode="Remote", department="Sales"),
+            emp("E3", D2),
+        ],
+    }
+    for batch_date, rows in days.items():
+        load_bronze(spark, lakehouse, batch_date, rows)
+        run(spark, batch_date, lakehouse_root=str(lakehouse), run_id=f"run-{batch_date}")
+
+    quarantine = spark.read.format("delta").load(
+        join_path(str(lakehouse), "silver_quarantine", "employees")
+    )
+    assert [(r.emp_id, r.dq_reasons) for r in quarantine.collect()] == [
+        ("E3", ["invalid_distance_km"])
+    ]
+
+    audit = (
+        spark.read.format("delta")
+        .load(join_path(str(lakehouse), "dq", "dq_audit_results"))
+        .filter(F.col("check_name") == "untracked_attribute_changed")
+    )
+    by_day = {r.batch_date.isoformat(): r for r in audit.collect()}
+    assert (by_day[D1].failed_count, by_day[D1].status) == (0, "PASS")
+    assert (by_day[D2].failed_count, by_day[D2].total_count) == (1, 3)
+    assert by_day[D2].status == "WARN"
 
 
 def test_check_scd2_no_overlaps_and_single_current(spark) -> None:

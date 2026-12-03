@@ -273,7 +273,7 @@ def run(
                 valid_count,
                 quarantine_count,
                 max_ratio=QUARANTINE_RATIO_MAX,
-                table_name="timesheets",
+                table_name=TABLE_NAME,
                 **common,
             ),
             check_rate(
@@ -281,14 +281,14 @@ def run(
                 raw_count,
                 check_name="duplicate_rate",
                 max_ratio=DUPLICATE_RATE_MAX,
-                table_name="timesheets",
+                table_name=TABLE_NAME,
                 **common,
             ),
             check_rate(
                 zombie_count,
                 raw_count - duplicate_count,
                 check_name="zombie_timesheets",
-                table_name="timesheets",
+                table_name=TABLE_NAME,
                 **common,
             ),
             check_rate(
