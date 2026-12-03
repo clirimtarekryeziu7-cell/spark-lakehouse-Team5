@@ -1,6 +1,6 @@
 from pyspark.sql import Row
 
-from spark_jobs.silver.transform_fx_rates import build_fx_rates_daily
+from spark_jobs.silver.transform_fx_rates import build_fx_quarantine, build_fx_rates_daily
 
 
 def test_saturday_takes_friday_rate(spark):
@@ -58,4 +58,16 @@ def test_latest_ingest_wins_for_same_day(spark):
     out = build_fx_rates_daily(bronze, "2026-01-03").collect()
     assert len(out) == 1
     assert out[0]["rate"] == 1.10
+
+
+def test_bad_rate_goes_to_quarantine(spark):
+    bronze = spark.createDataFrame(
+        [
+            Row(rate_date="2026-01-02", currency_from="EUR", currency_to="USD", rate="1.10", _ingested_at="2026-01-02 10:00:00", _source_file="fx_rates_2026-01-02.csv", _batch_date="2026-01-03"),
+            Row(rate_date="2026-01-02", currency_from="USD", currency_to="EUR", rate="abc", _ingested_at="2026-01-02 10:00:00", _source_file="fx_rates_2026-01-02.csv", _batch_date="2026-01-03"),
+        ]
+    )
+    bad = build_fx_quarantine(bronze, "2026-01-03").collect()
+    assert len(bad) == 1
+    assert bad[0]["reason"] == "invalid_rate"
     

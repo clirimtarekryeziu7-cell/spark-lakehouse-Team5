@@ -2,13 +2,14 @@
 
 Reads bronze/fx_rates and writes silver/silver_fx_rates_daily for one batch date.
 Weekend and holiday days take the last known rate (LOCF).
+Unusable rows of the batch go to silver_quarantine/silver_fx_rates_daily with a reason.
 Reference: docs/STUDENT_ASSIGNMENT.md (Sections 3.4, 4.2.B.3) and docs/SANITY_CHECKS.md.
 """
 
 import argparse
 import uuid
 
-from pyspark.sql import DataFrame, Window
+from pyspark.sql import Column, DataFrame, Window
 from pyspark.sql import functions as F
 
 from dq.framework import check_not_null, enforce_dq_gate, write_audit_results
@@ -18,16 +19,46 @@ from spark_jobs.common.spark_session import get_lakehouse_root, get_spark_sessio
 FX_RATES_SILVER = "silver_fx_rates_daily"
 
 
+def _is_usable(bronze: DataFrame) -> Column:
+    """True for a well-formed row whose rate is a number."""
+    not_corrupt = F.lit(True)
+    if "_corrupt_record" in bronze.columns:
+        not_corrupt = F.col("_corrupt_record").isNull()
+    return not_corrupt & F.col("rate").cast("double").isNotNull()
+
+
+def build_fx_quarantine(bronze: DataFrame, batch_date: str) -> DataFrame:
+    """Unusable rows of this batch, each with a `reason` (for silver_quarantine)."""
+    as_of = F.to_date(F.lit(validate_batch_date(batch_date)))
+    batch = bronze.where(F.col("_batch_date") == as_of)
+    if "_corrupt_record" in bronze.columns:
+        corrupt = F.col("_corrupt_record").isNotNull()
+    else:
+        corrupt = F.lit(False)
+    reason = F.when(corrupt, F.lit("malformed_record")).when(
+        F.col("rate").cast("double").isNull(), F.lit("invalid_rate")
+    )
+    return (
+        batch.withColumn("reason", reason)
+        .where(F.col("reason").isNotNull())
+        .withColumn("_batch_date", as_of)
+    )
+
+
 def build_fx_rates_daily(bronze: DataFrame, batch_date: str) -> DataFrame:
     as_of = F.to_date(F.lit(batch_date))
-    rates = bronze.select(
-        F.to_date("rate_date").alias("calendar_date"),
-        F.col("currency_from"),
-        F.col("currency_to"),
-        F.col("rate").cast("double").alias("rate_raw"),
-        F.col("_ingested_at"),
-        F.col("_source_file"),
-    ).where(F.col("calendar_date") <= as_of)
+    rates = (
+        bronze.where(_is_usable(bronze))
+        .select(
+            F.to_date("rate_date").alias("calendar_date"),
+            F.col("currency_from"),
+            F.col("currency_to"),
+            F.col("rate").cast("double").alias("rate_raw"),
+            F.col("_ingested_at"),
+            F.col("_source_file"),
+        )
+        .where(F.col("calendar_date") <= as_of)
+    )
 
     latest_first = Window.partitionBy("calendar_date", "currency_from", "currency_to").orderBy(
         F.col("_ingested_at").desc(), F.col("_source_file").desc()
@@ -93,6 +124,12 @@ def run(spark, batch_date, lakehouse_root=None, run_id=None):
     root = lakehouse_root or get_lakehouse_root()
     run_id = run_id or str(uuid.uuid4())
     bronze = spark.read.format("delta").load(join_path(root, "bronze", "fx_rates"))
+
+    quarantine = build_fx_quarantine(bronze, batch_date)
+    replace_partition(
+        spark, quarantine, join_path(root, "silver_quarantine", FX_RATES_SILVER), batch_date
+    )
+
     out = build_fx_rates_daily(bronze, batch_date)
     replace_partition(spark, out, join_path(root, "silver", FX_RATES_SILVER), batch_date)
     results = [
@@ -126,3 +163,4 @@ if __name__ == "__main__":
         run(spark, args.batch_date, args.lakehouse_root, args.run_id)
     finally:
         spark.stop()
+        
