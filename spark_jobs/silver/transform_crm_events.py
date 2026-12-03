@@ -75,6 +75,14 @@ def run(
     valid_df = checked_df.filter(F.size("dq_reasons") == 0).drop("dq_reasons")
     print("valid:", valid_df.count(), "quarantined:", quarantine_df.count())
 
+    clients_df = spark.read.format("delta").load(
+        join_path(lakehouse, "silver", "silver_clients")
+    ).select("client_id", "client_name", "tier")
+
+    enriched_df = valid_df.join(F.broadcast(clients_df), on="client_id", how="left")
+    print("after join:", enriched_df.count())
+    enriched_df.select("client_id", "client_name", "tier", "event_type").show(5)
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Build silver_crm_events.")
     parser.add_argument("--batch-date", required=True, help="Logical batch date (YYYY-MM-DD).")
