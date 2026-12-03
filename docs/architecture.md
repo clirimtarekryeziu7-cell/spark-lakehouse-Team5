@@ -31,7 +31,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | **Bronze (Full Load)** | `lakehouse/bronze/<table>` | None | Overwrite snapshot |
 | **Bronze (Daily Batch)** | `lakehouse/bronze/<table>` | `_batch_date` | Atomic `overwrite` + `replaceWhere _batch_date = DATE '<d>'` (`spark_jobs/common/io.py::replace_partition`). If an optional landing file is absent (weekend `fx_rates`, non-wave `employee_surveys`) the run is a no-op and Bronze is left untouched — a vanished/wiped landing file never erases raw history (a WARN is logged if Bronze already holds that date). A missing mandatory file fails the job. Withdrawing a delivered partition is a deliberate manual step (runbook §7). |
-| **Silver** | `lakehouse/silver/<table>` | <!-- TODO --> | <!-- TODO --> |
+| **Silver** | `lakehouse/silver/<table>` | `_batch_date` for `silver_fx_rates_daily` (Finance); other tables: TODO | Atomic `replaceWhere _batch_date = DATE '<d>'` via `spark_jobs/common/io.py::replace_partition` for `silver_fx_rates_daily`; other tables: TODO |
 | **Silver Quarantine** | `lakehouse/silver_quarantine/<table>` | `_batch_date` | Atomic `replaceWhere` on `_batch_date` via `spark_jobs/common/io.py::replace_partition` (an empty batch clears the partition in the same commit). The reference `transform_clients.py` still uses delete + append; new Silver jobs should use the helper. |
 | **Gold** | `lakehouse/gold/<table>` | <!-- TODO --> | <!-- TODO --> |
 | **DQ Audit** | `lakehouse/dq/dq_audit_results` | `batch_date` | Delete `(batch_date, layer, table_name)` + append |

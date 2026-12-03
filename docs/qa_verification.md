@@ -14,7 +14,7 @@
 | Bronze | Ingest all 10 datasets, metadata cols, idempotent | Hnin | Done — verified on 14-day slice |
 | HR | `silver_employees_scd2`, `silver_timesheets` (+ quarantine) | Hnin | Not started |
 | eNPS | `silver_survey_responses`, `silver_survey_answers` (+ quarantine) | Hnin | Not started |
-| Finance | `silver_fx_rates_daily`, `silver_invoices`, `silver_expenses` | Cli | |
+| Finance | `silver_fx_rates_daily`, `silver_invoices`, `silver_expenses` | Cli | FX done (PR #4); invoices and expenses not started |
 | CRM | `silver_clients`, `silver_crm_events` + skew evidence | Li | |
 | Gold | `gold_hr_enps_analytics`, `gold_employee_churn_features` (+ `gold_hr_attrition`, `gold_survey_comments`) | Hnin | Not started |
 | Gold | `gold_project_profitability` | _TBD_ | |
@@ -144,7 +144,11 @@ _Not started._ To record: cross-day `ts_id` duplicate check result, 14-day valid
 _Not started._ To record: 746 responses, 18 quarantined answers, 40 blank comments, survey wave windows.
 
 ## 4. Finance (Cli)
-_Owner to fill._
+- `silver_fx_rates_daily`: done (PR #4).
+  - 2026-01-05 (weekday): 6 rows, `is_forward_filled = false`.
+  - 2026-01-03 (Saturday): 6 rows, forward-filled from 2026-01-02 (`is_forward_filled = true`).
+  - No NULL rates in the 12 rows checked across both dates.
+- `silver_invoices`, `silver_expenses`: not started.
 
 ## 5. CRM (Li)
 _Owner to fill._
