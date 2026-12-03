@@ -57,7 +57,23 @@ def run(
         "_source_file",
         "_corrupt_record",
     )
-    parsed_df.show(5)
+    reasons = F.array(
+        F.when(F.col("_corrupt_record").isNotNull(), F.lit("malformed_record")),
+        F.when(F.col("event_id").isNull(), F.lit("missing_event_id")),
+        F.when(F.col("client_id").isNull(), F.lit("missing_client_id")),
+        F.when(F.col("event_ts").isNull(), F.lit("invalid_timestamp")),
+        F.when(
+            F.col("event_type").isNull()
+            | ~F.col("event_type").isin(
+                "page_view", "support_ticket", "contract_renewal", "api_call", "meeting_logged"
+            ),
+            F.lit("invalid_event_type"),
+        ),
+    )
+    checked_df = parsed_df.withColumn("dq_reasons", F.filter(reasons, lambda r: r.isNotNull()))
+    quarantine_df = checked_df.filter(F.size("dq_reasons") > 0)
+    valid_df = checked_df.filter(F.size("dq_reasons") == 0).drop("dq_reasons")
+    print("valid:", valid_df.count(), "quarantined:", quarantine_df.count())
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Build silver_crm_events.")
