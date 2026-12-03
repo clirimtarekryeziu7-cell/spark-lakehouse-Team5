@@ -70,4 +70,16 @@ def test_bad_rate_goes_to_quarantine(spark):
     bad = build_fx_quarantine(bronze, "2026-01-03").collect()
     assert len(bad) == 1
     assert bad[0]["reason"] == "invalid_rate"
+
+
+def test_malformed_row_goes_to_quarantine(spark):
+    bronze = spark.createDataFrame(
+        [
+            Row(rate_date="2026-01-02", currency_from="EUR", currency_to="USD", rate="1.10", _ingested_at="2026-01-02 10:00:00", _source_file="fx_rates_2026-01-02.csv", _batch_date="2026-01-03", _corrupt_record=None),
+            Row(rate_date=None, currency_from=None, currency_to=None, rate=None, _ingested_at=None, _source_file="fx_rates_2026-01-02.csv", _batch_date="2026-01-03", _corrupt_record="garbage line"),
+        ]
+    )
+    bad = build_fx_quarantine(bronze, "2026-01-03").collect()
+    assert len(bad) == 1
+    assert bad[0]["reason"] == "malformed_record"
     
