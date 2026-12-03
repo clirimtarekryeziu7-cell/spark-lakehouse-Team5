@@ -29,10 +29,15 @@ def run(
     run_id: str | None = None,
 ) -> None:
     """TODO: Build `silver/silver_crm_events` with documented skew mitigation."""
-    raise NotImplementedError(
-        "TODO: Implement Silver CRM events transformation with skew mitigation."
-    )
+    from pyspark.sql import functions as F
 
+    df = spark.read.format("delta").load("/opt/workspace/lakehouse/bronze/crm_events")
+    df.select(
+        "client_id",
+        "event_type",
+        F.get_json_object("payload", "$.latency_ms").alias("latency_ms"),
+        F.get_json_object("payload", "$.severity").alias("severity"),
+    ).show(10)
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Build silver_crm_events.")
