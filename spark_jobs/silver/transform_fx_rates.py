@@ -163,4 +163,3 @@ if __name__ == "__main__":
         run(spark, args.batch_date, args.lakehouse_root, args.run_id)
     finally:
         spark.stop()
-        
