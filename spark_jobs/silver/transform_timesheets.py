@@ -12,8 +12,8 @@ Per `batch_date` (the 200-day data has no `ts_id` in more than one daily batch, 
    `hours_exceed_24`, `post_termination_entry` (`work_date >=` the employee's earliest
    `termination_date` in `silver_employees_scd2`), plus `missing_ts_id` / `missing_emp_id` /
    `missing_work_date` / `missing_hours`, `unknown_emp_id` (no employee version covers
-   `work_date`) and `unknown_project_id` (not in `bronze/projects`; switch to
-   `silver_projects` once it exists).
+   `work_date`) and `unknown_project_id` (not in `silver_projects`, so a timesheet on a
+   project that Silver quarantined is quarantined too).
 3. **Write** valid rows to `silver/silver_timesheets` and quarantine rows to
    `silver_quarantine/timesheets`, each by atomic `replaceWhere` on `_batch_date`. These are
    two commits: if the second fails, re-run the date.
@@ -22,7 +22,7 @@ Per `batch_date` (the 200-day data has no `ts_id` in more than one daily batch, 
    quarantine ratio (> 8%), duplicate rate (> 5%), zombie timesheets (> 0) and `ts_id`s
    already in another Silver batch (> 0) as WARN; `row_count` INFO.
 
-Requires `silver_employees_scd2` first. (DAG wiring is still to do: Phase 5.)
+Requires `silver_employees_scd2` and `silver_projects` first. (DAG wiring is still to do: Phase 5.)
 """
 
 from __future__ import annotations
@@ -208,15 +208,17 @@ def run(
 
     bronze_path = join_path(lakehouse, "bronze", "timesheets")
     scd2_path = join_path(lakehouse, "silver", "silver_employees_scd2")
-    projects_path = join_path(lakehouse, "bronze", "projects")
+    projects_path = join_path(lakehouse, "silver", "silver_projects")
     silver_path = join_path(lakehouse, "silver", TABLE_NAME)
     quarantine_path = join_path(lakehouse, "silver_quarantine", "timesheets")
     audit_path = join_path(lakehouse, "dq", "dq_audit_results")
 
-    if not DeltaTable.isDeltaTable(spark, scd2_path):
-        raise FileNotFoundError(
-            f"{scd2_path} not found: run transform_employees_scd2 before transform_timesheets."
-        )
+    for path, job in (
+        (scd2_path, "transform_employees_scd2"),
+        (projects_path, "transform_projects"),
+    ):
+        if not DeltaTable.isDeltaTable(spark, path):
+            raise FileNotFoundError(f"{path} not found: run {job} before transform_timesheets.")
 
     batch = spark.read.format("delta").load(bronze_path).where(partition_predicate(batch_date))
     bronze_cols = batch.columns
