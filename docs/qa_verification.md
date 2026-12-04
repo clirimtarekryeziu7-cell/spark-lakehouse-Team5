@@ -12,7 +12,7 @@
 | Area | Requirement | Owner | Status |
 | :--- | :--- | :--- | :--- |
 | Bronze | Ingest all 10 datasets, metadata cols, idempotent | Hnin | Done — verified on 14-day slice |
-| HR | `silver_employees_scd2`, `silver_timesheets` (+ quarantine) | Hnin | Not started |
+| HR | `silver_employees_scd2`, `silver_timesheets` (+ quarantine) | Hnin | Done — verified on 14-day slice; 200-day run in §7 (pending) |
 | eNPS | `silver_survey_responses`, `silver_survey_answers` (+ quarantine) | Hnin | Not started |
 | Finance | `silver_fx_rates_daily`, `silver_invoices`, `silver_expenses` | Cli | |
 | CRM | `silver_clients`, `silver_projects`, `silver_crm_events` + skew evidence | Li | Done — verified on 14-day slice and 200 days |
@@ -55,7 +55,8 @@
 Run 2026-11-29 into an isolated root: `spark-submit spark_jobs/bronze/run_bronze_range.py --start-date 2026-01-01
 --end-date 2026-01-14 --lakehouse-root /opt/workspace/lakehouse/_verify14` (local[2] in `spark-master`).
 "Landing (direct)" = rows counted straight from the raw files, independent of the Bronze code (done for the three
-tables that differ from the doc; the others match the doc exactly).
+tables whose figures changed in SANITY_CHECKS v0.3.1). Expected values are from the **revalidated SANITY_CHECKS
+(upstream v0.3.1, merged into our `main` 2026-12-02)**.
 
 | Table | Expected (SANITY_CHECKS §1.A) | Landing (direct) | Bronze | Partitions | `_corrupt_record` | Result |
 | :--- | ---: | ---: | ---: | ---: | ---: | :---: |
@@ -63,12 +64,12 @@ tables that differ from the doc; the others match the doc exactly).
 | `projects` | 800 | | 800 | 1 snapshot | 0 | ✅ |
 | `survey_questions` | 10 | | 10 | 1 snapshot | 0 | ✅ |
 | `employees` | 16,800 | | 16,800 | 14 | 0 | ✅ |
-| `timesheets` | 34,675 | 36,368 | 36,368 | 14 | – | ⚠️ doc |
+| `timesheets` | 36,368 | 36,368 | 36,368 | 14 | – | ✅ |
 | `fx_rates` | 60 / 10 partitions | | 60 | 10 (weekends skipped) | 0 | ✅ |
 | `invoices` | 4,445 | | 4,445 | 14 | 0 | ✅ |
-| `expenses` | 6,894 | 7,191 | 7,191 | 14 | 0 | ⚠️ doc |
+| `expenses` | 7,191 | 7,191 | 7,191 | 14 | 0 | ✅ |
 | `crm_events` | 42,507 | | 42,507 | 14 | 0 | ✅ |
-| `employee_surveys` | 760 | 787 | 787 | 6 (Jan 9–14) | 0 | ⚠️ doc |
+| `employee_surveys` | 787 | 787 | 787 | 6 (Jan 9–14) | 0 | ✅ |
 
 Bronze DQ gate: 266 `dq_audit_results` rows for the 14 days, **0 not PASS** (incl. weekend `fx_rates`). *Measured before
 the `corrupt_records` check was added.*
@@ -78,22 +79,18 @@ as the table above, 0 `_corrupt_record` rows, and **370 Bronze audit rows, all P
 `non_empty_partition` 126, `corrupt_records` 104. That is 26 checks/day for Jan 1–8 and 27/day for Jan 9–14:
 before the first survey wave the `employee_surveys` table doesn't exist yet, so it gets no `corrupt_records` check.
 
-**⚠️ The 3 mismatches are between SANITY_CHECKS and the delivered files, not Bronze.** Bronze equals the landing
-files exactly. The **distinct-key counts match the doc**, but the files carry more duplicate rows:
+**History — resolved SANITY_CHECKS discrepancy.** The first version of SANITY_CHECKS listed lower raw figures for
+`timesheets` (34,675), `expenses` (6,894) and `employee_surveys` (760), and about half the injected anomalies. Our
+Bronze matched the delivered files exactly, so we flagged it as a doc issue. The prof revalidated the doc against
+the R2 dataset (upstream v0.3.1, "revalidate 14-day and 200-day sanity checks"); every figure we measured now
+matches it:
 
-| Dataset | Doc raw / distinct / extra | Files raw / distinct / extra |
+| Dataset | Raw / distinct / extra copies (doc v0.3.1 = ours) | Raw anomalies (doc v0.3.1 = ours) |
 | :--- | :--- | :--- |
-| `timesheets` (`ts_id`) | 34,675 / 33,051 / 1,624 | 36,368 / **33,051** / 3,317 |
-| `expenses` (`exp_id`) | 6,894 / 6,552 / 342 | 7,191 / **6,552** / 639 |
-| `employee_surveys` (`survey_id`) | 760 / 746 / 14 | 787 / **746** / 41 |
-
-For `expenses` and `employee_surveys` the difference is explained by extra duplicates alone. **For `timesheets`
-it is not:** raw anomalies in the files are ~2× the doc (`project_id IS NULL` 3,674 vs 1,742; `hours <= 0` 1,770
-vs 876; `hours > 24` 1,906 vs 908). The files have only 1,693 more rows than the doc, yet 1,932 more NULL-project
-rows (and 1,892 more out-of-range-hours rows), so duplicates alone cannot account for it — the delivered timesheet
-data itself differs from what SANITY_CHECKS describes. **Do not assume the doc's anomaly figures or its ~29,771
-valid-row target will match after dedup**; Phase 2 will record the actual post-dedup counts. Open question for the
-prof: which version of the timesheet expectations applies to the delivered dataset.
+| `timesheets` (`ts_id`) | 36,368 / 33,051 / 3,317 | `project_id IS NULL` 3,674 · `hours <= 0` 1,770 · `hours > 24` 1,906 |
+| `expenses` (`exp_id`) | 7,191 / 6,552 / 639 | – |
+| `employee_surveys` (`survey_id`) | 787 / 746 / 41 | see §3 |
+| `invoices` | 4,445 raw | EU dates in `issued_at` 441 · credit notes 455 (Finance owner verifies Silver) |
 
 **Scope of "Done":** verified through `run_bronze_range.py` (same `run()` functions Airflow will call). The DAG
 tasks are still `EmptyOperator` placeholders — Airflow wiring is Phase 5, so Airflow-level verification is pending.
@@ -132,13 +129,70 @@ Re-ran the full Bronze range runner (all 10 tables + Bronze DQ gate) for `2026-0
 - **Survey waves:** the wave number is embedded in `survey_id` (`SRV-<date>-<wave>-<emp_id>`). In the 200-day data,
   every 2026-01-09..16 row is wave `1` and every 2026-02-20..27 row is wave `2`. Silver will derive `survey_wave`
   from `survey_id`, with contiguous-date clustering as a WARN cross-check.
-- **SANITY_CHECKS discrepancy:** raw counts for `timesheets`, `expenses`, `employee_surveys` exceed the doc because
-  the delivered files contain more duplicate rows; distinct keys match (see §1.2).
+- **SANITY_CHECKS discrepancy (resolved):** the original doc understated raw counts and anomalies for
+  `timesheets`, `expenses` and `employee_surveys`; the revalidated doc (v0.3.1) matches our Bronze (see §1.2).
 
 ---
 
 ## 2. HR Silver (Hnin)
-_Not started._ To record: cross-day `ts_id` duplicate check result, 14-day valid count vs ~29,771, SCD2 overlap check.
+_In progress._
+
+**`silver_timesheets` (14-day slice, 2026-11-29):** ran the job for each date 2026-01-01..14 on the real Bronze,
+after `silver_employees_scd2`.
+
+| Check | Result |
+| :--- | :--- |
+| Reconciliation | 36,368 Bronze rows = 26,711 Silver + 9,657 quarantine ✅ (no row lost) |
+| Dedup | 3,317 extra copies → quarantine `duplicate_ts_id`; 33,051 distinct `ts_id` kept for validation (= SANITY_CHECKS distinct count) |
+| Valid rows | **26,711** ✅, within SANITY_CHECKS' **26,709–26,711** (top of the range, since our tie-breaker prefers a usable copy). Independent cross-check: distinct `ts_id`s having at least one copy with a project and 0 < hours ≤ 24, counted straight from Bronze = **26,711** ✅. Quarantined distinct `ts_id`s: 33,051 − 26,711 = 6,340 (doc: 6,342 when keeping first). |
+| Quarantine reasons | `missing_project_id` 3,674 · `non_positive_hours` 1,770 · `hours_exceed_24` 1,906 · `duplicate_ts_id` 3,317 · `post_termination_entry` / `unknown_emp_id` / `unknown_project_id` 0. `unknown_project_id` re-checked against `silver_projects` (800 projects, 0 quarantined): still 0 of 36,368 Bronze rows. The first three equal the raw anomaly counts in Bronze (§1.2) exactly, because extra copies keep their own rule reasons too. |
+| Zombies | 0 (no departures in the first 14 days; logic covered by tests, real check in the 200-day backfill) |
+| DQ audit | 9 checks × 14 days = 126 rows. ERROR checks (`row_reconciliation`, `expected_schema`, `not_null_ts_id`, `unique_ts_id`) all PASS. WARN: `quarantine_ratio` every day (measured as ~19% rule violations of deduplicated rows; under the team definition adopted after PR #6, all quarantined rows ÷ Bronze rows, the 14-day total is 9,657 ÷ 36,368 ≈ 27%, still > 8%), `duplicate_rate` 13 of 14 days (> 5%). Both reflect the known upstream issues, as intended. `cross_batch_duplicate_ts_id` 0 every day. |
+| Re-run `2026-01-05` on real data | Silver rows, quarantine rows (incl. reasons) and audit row count (126) identical before and after ✅ |
+| Tests | `tests/test_hr_silver_timesheets.py`, 6 passed (spark-master container): exact / near / invalid-vs-valid / both-invalid duplicates, every quarantine rule, zombies on and after the termination day, including when the termination-day snapshot was quarantined by SCD2, audit checks incl. row reconciliation, re-run idempotency, schema, missing SCD2 error |
+| QA review | `lakehouse-qa-reviewer`: no blockers. Fixed: count raw rows from Bronze + ERROR `row_reconciliation`; zombie check uses the employee's earliest termination (not just the version on `work_date`); extra copies keep all their reasons; doc nits. Its claim that the cross-batch evidence was missing is covered by the 200-day dedup-scope table below. |
+
+The tie-breaker keeps the copy with valid hours and a project first, then the **lower** hours (architecture §4).
+SANITY_CHECKS' "keeping first" gives 26,709: in 2 `ts_id`s the first copy is invalid but a later one is usable.
+"Prefer a usable copy" keeps those 2, which is the maximum valid count any tie-breaker can reach.
+
+**`silver_employees_scd2` (14-day slice, 2026-11-29):** ran the job for each date 2026-01-01..14 on the real Bronze.
+
+| Check | Result |
+| :--- | :--- |
+| Versions | 1,204 = 1,200 employees + 4 tracked-attribute changes (1,196 employees with 1 version, 4 with 2) |
+| Independent cross-check | 4 raw change events counted straight from Bronze strings with `lag` → expects 1,204 ✅ |
+| Current versions | 1,200 (one per employee) |
+| Terminations | 0 in the first 14 days (raw day-14 snapshot also has 0 inactive) |
+| Input reconciliation | 16,800 Bronze rows (= SANITY_CHECKS) = 16,800 valid + 0 quarantined ✅ (re-checked after the QA fixes) |
+| Quarantine | 0 rows (the employee snapshots are clean; 200-day profile also found no invalid values and 0 duplicate `(emp_id, snapshot_date)`) |
+| DQ audit | 98 rows (7 checks × 14 days), all PASS |
+| Tests | `tests/test_hr_silver_scd2.py`, 10 passed: versions and closed intervals, A → B → A, departure, untracked change; invalid, duplicate and malformed rows quarantined (old version stays open); duplicate pick independent of row order; failed ERROR gate leaves the published table untouched; point-in-time join; out-of-order re-run identical (all columns); schema + audit; negative `distance_km` quarantined and `untracked_attribute_changed` WARN; DQ check unit tests |
+| QA review | `lakehouse-qa-reviewer`: no blockers; 3 should-fix (quarantine rebuilt with history, deterministic same-day dedup into quarantine, missing tests) and the doc nits fixed |
+| PR #3 review | Fixed: negative `distance_km` quarantined; `untracked_attribute_changed` WARN added; one `table_name` per job in `dq_audit_results` (`silver_employees_scd2`, `silver_timesheets`); zombie test renamed to match the earliest-termination rule; SANITY_CHECKS v0.3.1 figures. `unknown_project_id` now checked against `silver_projects` (after PR #6). Open: 200-day run (§7) |
+
+Note: because the job rebuilds from **all** Bronze snapshots, the `2026-01-01` run already shows all 1,204
+versions when Bronze holds 14 days. In the daily DAG, Bronze only holds dates up to the run date, so this only
+matters for re-runs, where it is the intended behaviour (re-runs never truncate history).
+
+200-day profile of the raw employees data (for the backfill): 240,000 rows, 1,200 employees every day, 113
+departures (`termination_date` always equals the first inactive snapshot date), 199 tracked changes over 197
+employees, no reactivations, no untracked-attribute changes, 1,000 NULL `manager_id` (valid: no manager).
+
+**Dedup scope (Gap 2), checked 2026-11-29 on all 200 landing days, read straight from the raw files:**
+
+| Dataset | Rows | Distinct keys | Keys duplicated within one day | Keys duplicated across days |
+| :--- | ---: | ---: | ---: | ---: |
+| `timesheets` (`ts_id`) | 507,382 | 461,306 | 44,874 | **0** |
+| `employee_surveys` (`survey_id`, 16 wave days) | 2,059 | 1,954 | 105 | **0** |
+| `expenses` (`exp_id`) | 101,491 | 92,264 | 9,003 | **0** |
+
+- No key appears in more than one daily batch, so **dedup within each `_batch_date` is enough**. There's no need to
+  check earlier Silver partitions, and each day can be processed (and re-run) on its own.
+- `timesheets`: `work_date` always equals the batch date. Of the 44,874 duplicated `ts_id` groups, 19,652 are exact
+  copies and 23,057 differ in `hours` (near-duplicates), so the tie-breaker has to choose between different values.
+- Holdout caveat: this is a property of the 200 delivered days. A WARN check on cross-day duplicates in Silver
+  would catch it if the holdout behaves differently.
 
 ## 3. eNPS Silver (Hnin)
 _Not started._ To record: 746 responses, 18 quarantined answers, 40 blank comments, survey wave windows.
@@ -237,4 +291,5 @@ Method, before/after metrics, limits and Spark UI screenshots: [`architecture.md
 _Owners to fill._
 
 ## 7. Full 200-day backfill & holdout readiness
-_To fill after the full backfill._
+_To fill after the full backfill._ HR targets from SANITY_CHECKS (200 days): **1,399** SCD2 versions, **113**
+terminations, **4,035** post-termination timesheet entries (`post_termination_entry` / `zombie_timesheets`).
