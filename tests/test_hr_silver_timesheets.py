@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from datetime import date
 from pathlib import Path
 
@@ -9,7 +10,6 @@ import pytest
 from pyspark.sql import functions as F
 
 from spark_jobs.bronze.ingest_hr import EMPLOYEES_RAW_SCHEMA, TIMESHEETS_RAW_SCHEMA
-from spark_jobs.bronze.ingest_reference import PROJECTS_RAW_SCHEMA
 from spark_jobs.common.io import add_bronze_metadata, replace_partition, write_full_load
 from spark_jobs.common.spark_session import join_path
 from spark_jobs.silver import transform_employees_scd2, transform_timesheets
@@ -93,8 +93,12 @@ def lakehouse(spark, tmp_path: Path) -> Path:
         replace_partition(
             spark, add_bronze_metadata(ts, d), join_path(str(root), "bronze", "timesheets"), d
         )
-    projects = spark.createDataFrame([("P1", "C1", "1000", "Active", None)], PROJECTS_RAW_SCHEMA)
-    write_full_load(add_bronze_metadata(projects, D1), join_path(str(root), "bronze", "projects"))
+    # Only `silver_projects` is written: the job must not fall back to `bronze/projects`.
+    projects = spark.createDataFrame(
+        [("P1", "C1", 1000.0, "Active")],
+        "project_id string, client_id string, budget_eur double, status string",
+    )
+    write_full_load(projects, join_path(str(root), "silver", "silver_projects"))
     transform_employees_scd2.run(spark, D3, lakehouse_root=str(root), run_id="scd2")
     return root
 
@@ -222,3 +226,9 @@ def test_output_schema(spark, lakehouse: Path) -> None:
 def test_missing_scd2_table_fails_clearly(spark, tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError, match="transform_employees_scd2"):
         transform_timesheets.run(spark, D1, lakehouse_root=str(tmp_path / "empty"))
+
+
+def test_missing_silver_projects_fails_clearly(spark, lakehouse: Path) -> None:
+    shutil.rmtree(lakehouse / "silver" / "silver_projects")
+    with pytest.raises(FileNotFoundError, match="transform_projects"):
+        _run(spark, lakehouse, D1)
