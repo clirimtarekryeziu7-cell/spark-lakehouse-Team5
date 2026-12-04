@@ -240,6 +240,7 @@ def run(
         valid_count = valid.count()
         duplicate_count = evaluated.filter(is_duplicate).count()
         quarantine_count = evaluated.filter(~is_valid & ~is_duplicate).count()  # rule violations
+        quarantined_total = evaluated_count - valid_count  # rule violations + duplicate copies
         zombie_count = evaluated.filter(
             ~is_duplicate & F.array_contains("dq_reasons", "post_termination_entry")
         ).count()
@@ -269,9 +270,11 @@ def run(
             check_not_null(valid, "ts_id", table_name=TABLE_NAME, **common),
             check_unique_key(valid, ["ts_id"], table_name=TABLE_NAME, **common),
             row_count_record(valid, table_name=TABLE_NAME, **common),
+            # All quarantined rows / batch rows (assignment §4.3 wording); duplicates also get
+            # their own `duplicate_rate` check below.
             check_quarantine_ratio(
                 valid_count,
-                quarantine_count,
+                quarantined_total,
                 max_ratio=QUARANTINE_RATIO_MAX,
                 table_name=TABLE_NAME,
                 **common,
