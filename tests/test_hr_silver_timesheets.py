@@ -185,7 +185,8 @@ def test_audit_checks_and_gate(spark, lakehouse: Path) -> None:
     for name in ("row_reconciliation", "expected_schema", "not_null_ts_id", "unique_ts_id"):
         assert d1[name].status == "PASS"
     assert (d1["duplicate_rate"].status, d1["duplicate_rate"].failed_count) == ("WARN", 4)
-    assert (d1["quarantine_ratio"].failed_count, d1["quarantine_ratio"].total_count) == (6, 11)
+    # All quarantined rows (6 rule violations + 4 duplicate copies) / all 15 Bronze rows.
+    assert (d1["quarantine_ratio"].failed_count, d1["quarantine_ratio"].total_count) == (10, 15)
     assert d1["zombie_timesheets"].status == "PASS"
 
     assert (

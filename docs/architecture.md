@@ -242,6 +242,8 @@ Gold aggregation).
 
 `table_name` in `dq_audit_results` is the output table's name for every check a job writes, quarantine checks
 included (e.g. `silver_timesheets`, not `timesheets`), so the DQ dashboard shows one row per table.
+`quarantine_ratio` is every quarantined row (rule violations and duplicate copies) ÷ the rows the job read for the
+batch (§4.3 wording); tables with duplicates also report them separately as `duplicate_rate`.
 
 | Layer | Table | Check Name | Severity | Rule / Threshold | Action on Failure |
 | :--- | :--- | :--- | :---: | :--- | :--- |
@@ -272,7 +274,7 @@ included (e.g. `silver_timesheets`, not `timesheets`), so the DQ dashboard shows
 | Silver | `silver_timesheets` | `expected_schema`, `not_null_ts_id`, `unique_ts_id` | `ERROR` | Schema = `SILVER_TIMESHEETS_SCHEMA`; `ts_id` not NULL and unique in the batch (guards against regressions in the dedup logic) | Fail task; partition not replaced |
 | Silver | `silver_timesheets` | `row_count` | `INFO` | Valid rows in the batch | Log only |
 | Silver | `silver_timesheets` | `cross_batch_duplicate_ts_id` | `WARN` | Valid `ts_id`s already in another Silver batch > 0 | Log (per-batch dedup assumption broken) |
-| Silver | `silver_timesheets` | `quarantine_ratio` | `WARN` | Rule violations ÷ deduplicated rows > 8% (duplicates excluded) | Log; rows in `silver_quarantine/timesheets` with `dq_reasons`: `missing_project_id`, `non_positive_hours`, `hours_exceed_24`, `post_termination_entry`, `unknown_emp_id`, `unknown_project_id`, `missing_*` |
+| Silver | `silver_timesheets` | `quarantine_ratio` | `WARN` | All quarantined rows (rule violations + duplicate copies) ÷ Bronze rows in the batch > 8% | Log; rows in `silver_quarantine/timesheets` with `dq_reasons`: `missing_project_id`, `non_positive_hours`, `hours_exceed_24`, `post_termination_entry`, `unknown_emp_id`, `unknown_project_id`, `missing_*` |
 | Silver | `silver_timesheets` | `duplicate_rate` | `WARN` | Extra `ts_id` copies ÷ raw rows > 5% | Log; copies in quarantine as `duplicate_ts_id` |
 | Silver | `silver_timesheets` | `zombie_timesheets` | `WARN` | Any kept entry with `work_date >=` the employee's earliest `termination_date` in `silver_employees_scd2` (not only the version valid on `work_date`, so a quarantined or backdated termination snapshot is still caught; assumes no rehires) | Log; rows quarantined as `post_termination_entry` |
 | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> |
