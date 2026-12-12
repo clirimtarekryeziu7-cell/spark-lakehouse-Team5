@@ -171,9 +171,10 @@ def run(
             read_count,
             **info,
         ),
-        # Duplicates are expected in this source, so they get their own WARN (§4.3 duplicate rate)
-        # and are left out of the 8% quarantine ratio.
-        quarantine_ratio_result(quarantined_count - duplicates, read_count, **info),
+        # Team definition (§6): every quarantined row, duplicates included, as for timesheets.
+        # Expenses carry ~9% duplicates by design, so this WARNs most days; `duplicate_rate`
+        # below reports the duplicate share on its own.
+        quarantine_ratio_result(quarantined_count, read_count, **info),
         build_result(
             "duplicate_rate",
             "WARN",

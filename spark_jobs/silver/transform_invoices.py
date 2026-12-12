@@ -186,8 +186,9 @@ def run(
             read_count,
             **info,
         ),
-        # Duplicates get their own WARN, as for expenses, and stay out of the 8% ratio.
-        quarantine_ratio_result(quarantined_count - duplicates, read_count, **info),
+        # Team definition (§6): every quarantined row, duplicates included; duplicates also get
+        # their own `duplicate_rate` WARN below.
+        quarantine_ratio_result(quarantined_count, read_count, **info),
         build_result(
             "duplicate_rate",
             "WARN",
