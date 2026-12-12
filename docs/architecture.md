@@ -31,9 +31,12 @@ flowchart LR
 | :--- | :--- | :--- | :--- |
 | **Bronze (Full Load)** | `lakehouse/bronze/<table>` | None | Overwrite snapshot |
 | **Bronze (Daily Batch)** | `lakehouse/bronze/<table>` | `_batch_date` | Atomic `overwrite` + `replaceWhere _batch_date = DATE '<d>'` (`spark_jobs/common/io.py::replace_partition`). If an optional landing file is absent (weekend `fx_rates`, non-wave `employee_surveys`) the run is a no-op and Bronze is left untouched — a vanished/wiped landing file never erases raw history (a WARN is logged if Bronze already holds that date). A missing mandatory file fails the job. Withdrawing a delivered partition is a deliberate manual step (runbook §7). |
-| **Silver** | `lakehouse/silver/<table>` | `_batch_date` for `silver_fx_rates_daily` (Finance); other tables: TODO | Atomic `replaceWhere _batch_date = DATE '<d>'` via `spark_jobs/common/io.py::replace_partition` for `silver_fx_rates_daily`; other tables: TODO |
+| **Silver** | `lakehouse/silver/<table>` | <!-- TODO --> | <!-- TODO --> |
+| ↳ `silver_fx_rates_daily` | `lakehouse/silver/silver_fx_rates_daily` | `_batch_date` | Per batch: one row per currency pair for the batch date (calendar spine + forward-fill from rates dated on or before it), DQ gate, then `replace_partition`. Quarantine `silver_quarantine/fx_rates`. |
+| ↳ `silver_expenses`, `silver_invoices` | `lakehouse/silver/silver_<table>` | `_batch_date` | Per batch: validate, dedup, EUR conversion, quarantine + audit, DQ gate, then `replace_partition` for Silver. Quarantine `silver_quarantine/expenses`, `silver_quarantine/invoices`. Run by `transform_invoices_expenses.py` (expenses first). Need `silver_fx_rates_daily`; invoices also need `silver_projects`. |
 | **Silver Quarantine** | `lakehouse/silver_quarantine/<table>` | `_batch_date` | Atomic `replaceWhere` on `_batch_date` via `spark_jobs/common/io.py::replace_partition` (an empty batch clears the partition in the same commit). The reference `transform_clients.py` still uses delete + append; new Silver jobs should use the helper. |
 | **Gold** | `lakehouse/gold/<table>` | <!-- TODO --> | <!-- TODO --> |
+| ↳ `gold_department_finance` | `lakehouse/gold/gold_department_finance` | None | Rebuilt from all of `silver_expenses` and overwritten after its DQ gate passes (re-running any date gives the same table). |
 | **DQ Audit** | `lakehouse/dq/dq_audit_results` | `batch_date` | Delete `(batch_date, layer, table_name)` + append |
 
 ### 2.1 Bronze Table Contract (owner: Hnin)
@@ -113,7 +116,7 @@ one SparkSession.
 | Dataset | Business Key | Tie-Breaker Ordering Rule | Rationale |
 | :--- | :--- | :--- | :--- |
 | `timesheets` | `ts_id` | <!-- TODO --> | <!-- TODO --> |
-| `expenses` | `exp_id` | <!-- TODO --> | <!-- TODO --> |
+| `expenses` | `exp_id` | `Window.partitionBy(exp_id).orderBy(_ingested_at DESC, _source_file DESC, _row_hash DESC)`, among the batch's valid rows; row 1 kept, the others go to `silver_quarantine/expenses` as `duplicate_exp_id` | The source repeats an `exp_id` inside one file with different amounts, so ingest time and file tie; `_row_hash` (SHA-256 of the raw values, NULLs marked) differs for every distinct row, so the same row wins on every re-run whatever the file order. Scope is one batch: ids embed the date and no `exp_id` appears in two daily files (checked on the 14-day slice). Same rule for `fx_rates` (`rate_date`, pair) and `invoices` (`inv_id`). |
 | `employee_surveys` | `survey_id` | <!-- TODO --> | <!-- TODO --> |
 
 ---
@@ -216,6 +219,19 @@ Gold aggregation).
 | Silver | `silver_crm_events` | `payload_required_fields` | `WARN` | Count of Silver rows missing a payload field of their own `event_type` | Log; row stays in Silver |
 | Silver | `silver_crm_events` | quarantine routing | – | `malformed_record`, `missing_event_id`, `missing_client_id`, `invalid_timestamp`, `invalid_event_type`, `invalid_payload`, `unknown_client_id`, `duplicate_event_id` | Row goes to `silver_quarantine/crm_events` with `dq_reasons` |
 | Silver | `silver_projects` | quarantine routing | – | `malformed_record`, `missing_project_id`, `missing_client_id`, `unknown_client_id`, `invalid_budget` (missing or ≤ 0), `invalid_status`, `duplicate_project_id` | Row goes to `silver_quarantine/projects` with `dq_reasons` |
+| Silver | `silver_fx_rates_daily`, `silver_expenses`, `silver_invoices` | `expected_schema`, `row_reconciliation` | `ERROR` | Output columns and types as documented; Bronze batch rows = usable rows + quarantined rows | Fail task before Silver is written |
+| Silver | `silver_fx_rates_daily` | `not_null_rate`, `unique_date_pair` | `ERROR` | Every pair has a rate on the batch date; one row per (`calendar_date`, pair) | Fail task before Silver is written |
+| Silver | `silver_fx_rates_daily` | `fx_bad_rates` | `WARN` | Quarantined FX rows in the batch = 0 (a quarantined rate means that pair falls back to an older rate) | Log; row goes to quarantine |
+| Silver | `silver_fx_rates_daily` | `missing_weekday_rate` | `WARN` | On a weekday, no pair is forward-filled (catches a missing pair or a holiday the Bronze gate lets through) | Log |
+| Silver | `silver_expenses` | `not_null_exp_id`, `unique_exp_id`, `zero_null_amount_eur` | `ERROR` | Key non-null and unique; every row has an EUR amount (no FX rate for its date and currency fails here) | Fail task before Silver is written |
+| Silver | `silver_expenses` | `duplicate_rate` | `WARN` | Extra `exp_id` copies > 15% of the batch (the source has 6–10.5% a day by design; left out of `quarantine_ratio`) | Log; copies go to quarantine |
+| Silver | `silver_invoices` | `not_null_inv_id`, `unique_inv_id`, `zero_null_amount_eur`, `zero_null_net_amount_eur` | `ERROR` | Key non-null and unique; every row has an EUR amount | Fail task before Silver is written |
+| Silver | `silver_invoices` | `orphan_project_id` | `WARN` | Count of invoices whose `project_id` is not in `silver_projects` (`left_anti`), same rule as CRM's `unknown_client_id` | Log; row goes to quarantine |
+| Silver | `silver_fx_rates_daily`, `silver_expenses`, `silver_invoices` | `quarantine_ratio` | `WARN` | More than 8% of the batch quarantined (§4.3); expenses exclude duplicates | Log |
+| Silver | `silver_fx_rates_daily` | quarantine routing | – | `malformed_record`, `invalid_rate` (missing, non-numeric or ≤ 0), `duplicate_fx_rate` | Row goes to `silver_quarantine/fx_rates` with `dq_reasons` |
+| Silver | `silver_expenses` | quarantine routing | – | `malformed_record`, `missing_exp_id`, `invalid_amount`, `invalid_currency`, `invalid_date`, `duplicate_exp_id` | Row goes to `silver_quarantine/expenses` with `dq_reasons` |
+| Silver | `silver_invoices` | quarantine routing | – | `malformed_record`, `missing_inv_id`, `invalid_amount`, `invalid_currency`, `invalid_date` (`issued_at` / `paid_at` neither ISO nor `DD.MM.YYYY`), `orphan_project_id`, `duplicate_inv_id`. Credit notes and NULL `paid_at` stay valid | Row goes to `silver_quarantine/invoices` with `dq_reasons` |
+| Gold | `gold_department_finance` | `not_null_total_expense_eur`, `unique_grain`, `expense_reconciliation` | `ERROR` | Totals non-null; one row per (`department`, `category`, `year_month`); `SUM(expense_count)` = `silver_expenses` rows | Fail task before Gold is written |
 | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> |
 
 ---
