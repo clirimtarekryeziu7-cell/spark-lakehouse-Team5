@@ -27,6 +27,13 @@ from spark_jobs.silver.transform_expenses import EXPENSES_SILVER
 
 GOLD_TABLE = "gold_department_finance"
 GRAIN = ["department", "category", "year_month"]
+EXPECTED_SCHEMA = {
+    "department": "string",
+    "category": "string",
+    "year_month": "string",
+    "total_expense_eur": "double",
+    "expense_count": "bigint",
+}
 
 
 def build_department_finance(expenses: DataFrame) -> DataFrame:
@@ -55,9 +62,12 @@ def run(
     rows = out.count()
     info = {"run_id": run_id, "batch_date": batch_date, "layer": "gold", "table_name": GOLD_TABLE}
     reconciled = expenses.count() - (out.agg(F.sum("expense_count")).first()[0] or 0)
+    actual = {f.name: f.dataType.simpleString() for f in out.schema.fields}
+    wrong_columns = sum(1 for c, t in EXPECTED_SCHEMA.items() if actual.get(c) != t)
     results = [
         row_count_record(out, **info),
-        check_not_null(out, "total_expense_eur", **info),
+        _result("expected_schema", wrong_columns, len(EXPECTED_SCHEMA), **info),
+        *[check_not_null(out, column, **info) for column in [*GRAIN, "total_expense_eur"]],
         _result("unique_grain", unique_key_violations(out, *GRAIN), rows, **info),
         _result("expense_reconciliation", abs(reconciled), expenses.count(), **info),
     ]

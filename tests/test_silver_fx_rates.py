@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from pyspark.sql import Row
 
+from dq.framework import DQGateFailedError
 from spark_jobs.common.spark_session import join_path
+from spark_jobs.silver.finance_common import EXPECTED_FX_PAIRS
 from spark_jobs.silver.transform_fx_rates import (
     build_fx_quarantine,
     build_fx_rates_daily,
@@ -146,6 +149,25 @@ def test_bad_weekday_rate_falls_back_to_previous_day_visibly(spark):
     assert row["is_forward_filled"] is True
 
 
+@pytest.mark.parametrize("rate", ["NaN", "Infinity", "1e400", "-1.1"])
+def test_nan_infinite_or_negative_rate_goes_to_quarantine(spark, rate):
+    bad = build_fx_quarantine(bronze(spark, fx_row(rate=rate)), "2026-01-02")
+    assert [r["dq_reasons"] for r in bad.collect()] == [["invalid_rate"]]
+
+
+def test_unexpected_date_format_is_quarantined_not_a_crash(spark):
+    bad = build_fx_quarantine(
+        bronze(spark, fx_row(rate_date="2026-1-2", _batch_date="2026-01-02")), "2026-01-02"
+    )
+    assert [r["dq_reasons"] for r in bad.collect()] == [["invalid_date"]]
+
+
+def test_rates_delivered_in_a_later_batch_are_ignored(spark):
+    late_fix = fx_row(rate="1.50", _batch_date="2026-01-05", _ingested_at="2026-01-05 10:00:00")
+    out = build_fx_rates_daily(bronze(spark, fx_row(), late_fix), "2026-01-02").collect()
+    assert out[0]["rate"] == 1.10
+
+
 # ---------- the whole job against Delta ----------
 
 
@@ -165,28 +187,66 @@ def _write_bronze(spark, root: str, *rows) -> None:
     )
 
 
+def all_pairs(rate_date, **bad_rates):
+    """One row per expected pair; `bad_rates` maps "USD_EUR" to a replacement rate string."""
+    return [
+        fx_row(rate_date, pair=pair, rate=bad_rates.get("_".join(pair), "1.10"))
+        for pair in EXPECTED_FX_PAIRS
+    ]
+
+
+def _audit(spark, root):
+    rows = spark.read.format("delta").load(join_path(root, "dq", "dq_audit_results"))
+    return rows.where("table_name = 'silver_fx_rates_daily'")
+
+
 def test_run_writes_audit_quarantine_and_is_idempotent(spark, tmp_path: Path):
     root = str(tmp_path)
-    _write_bronze(
-        spark, root, fx_row("2026-01-05"), fx_row("2026-01-05", pair=("USD", "EUR"), rate="abc")
-    )
+    _write_bronze(spark, root, *all_pairs("2026-01-02"), *all_pairs("2026-01-05", USD_EUR="abc"))
 
+    run(spark, "2026-01-02", lakehouse_root=root, run_id="run-0")
     run(spark, "2026-01-05", lakehouse_root=root, run_id="run-1")
     counts = run(spark, "2026-01-05", lakehouse_root=root, run_id="run-2")
 
-    def read(*parts):
-        return spark.read.format("delta").load(join_path(root, *parts))
-
-    assert counts == {"read": 2, "rows": 1, "quarantined": 1}
-    assert read("silver", "silver_fx_rates_daily").count() == 1
-    assert read("silver_quarantine", "fx_rates").count() == 1
-    audit = {
-        r["check_name"]: r
-        for r in read("dq", "dq_audit_results")
-        .where("table_name = 'silver_fx_rates_daily'")
-        .collect()
+    silver = spark.read.format("delta").load(join_path(root, "silver", "silver_fx_rates_daily"))
+    quarantine = spark.read.format("delta").load(join_path(root, "silver_quarantine", "fx_rates"))
+    assert counts == {"read": 6, "rows": 6, "quarantined": 1}
+    assert silver.count() == 12
+    assert quarantine.count() == 1
+    day = {
+        r["check_name"]: (r["status"], r["run_id"])
+        for r in _audit(spark, root).where("batch_date = DATE '2026-01-05'").collect()
     }
-    assert {r["run_id"] for r in audit.values()} == {"run-2"}
-    assert audit["not_null_rate"]["status"] == "PASS"
-    assert audit["row_reconciliation"]["status"] == "PASS"
-    assert audit["fx_bad_rates"]["status"] == "WARN"
+    assert {run_id for _, run_id in day.values()} == {"run-2"}
+    assert day["expected_pairs"][0] == "PASS"
+    assert day["row_reconciliation"][0] == "PASS"
+    assert day["fx_bad_rates"][0] == "WARN"
+    assert day["missing_weekday_rate"][0] == "WARN"
+
+
+def test_weekend_run_forward_fills_every_pair(spark, tmp_path: Path):
+    root = str(tmp_path)
+    _write_bronze(spark, root, *all_pairs("2026-01-02"))
+
+    run(spark, "2026-01-02", lakehouse_root=root, run_id="fri")
+    counts = run(spark, "2026-01-03", lakehouse_root=root, run_id="sat")
+
+    saturday = (
+        spark.read.format("delta")
+        .load(join_path(root, "silver", "silver_fx_rates_daily"))
+        .where("calendar_date = DATE '2026-01-03'")
+    )
+    assert counts == {"read": 0, "rows": 6, "quarantined": 0}
+    assert saturday.where("is_forward_filled AND rate = 1.10").count() == 6
+
+
+def test_missing_pair_stops_the_job_before_silver_is_written(spark, tmp_path: Path):
+    root = str(tmp_path)
+    _write_bronze(spark, root, *all_pairs("2026-01-02")[:5])
+
+    with pytest.raises(DQGateFailedError):
+        run(spark, "2026-01-02", lakehouse_root=root, run_id="run-1")
+
+    assert not (tmp_path / "silver" / "silver_fx_rates_daily").exists()
+    failed = _audit(spark, root).where("check_name = 'expected_pairs'").collect()
+    assert failed[0]["status"] == "FAIL"

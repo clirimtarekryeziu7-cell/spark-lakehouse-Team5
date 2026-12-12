@@ -6,7 +6,8 @@ The logic lives in two modules:
   `silver_projects`, EUR conversion, quarantine.
 Both run the hard DQ check "zero NULL EUR amounts" and the gate before writing Silver.
 
-Expenses run first because they do not need `silver_projects`.
+Both jobs always run (a failure in one does not skip the other), then the task fails if either
+failed. Expenses run first because they do not need `silver_projects`.
 Reference: `docs/STUDENT_ASSIGNMENT.md` (Sections 3.4, 3.5, 4.2.B.4-5) and `docs/SANITY_CHECKS.md`.
 """
 
@@ -29,8 +30,16 @@ def run(
 ) -> None:
     """Build `silver/silver_expenses` and `silver/silver_invoices` for `batch_date`."""
     run_id = run_id or str(uuid.uuid4())
-    transform_expenses.run(spark, batch_date, lakehouse_root, run_id)
-    transform_invoices.run(spark, batch_date, lakehouse_root, run_id)
+    # Run both even if the first fails, so one table's gate does not hold back the other;
+    # then fail the task if either failed.
+    errors: list[Exception] = []
+    for job in (transform_expenses, transform_invoices):
+        try:
+            job.run(spark, batch_date, lakehouse_root, run_id)
+        except Exception as exc:  # re-raised below
+            errors.append(exc)
+    if errors:
+        raise errors[0]
 
 
 def parse_args() -> argparse.Namespace:

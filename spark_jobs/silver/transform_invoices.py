@@ -12,8 +12,9 @@ Reads bronze/invoices for one batch date and replaces that partition of silver/s
   CRM uses for unknown clients.
 - EUR: `amount * rate` from `silver_fx_rates_daily` on `issued_date` (EUR = 1.0). A missing rate
   leaves `amount_eur` NULL, so the hard `zero_null_amount_eur` check stops the run.
-- Other quarantine reasons: `malformed_record`, `missing_inv_id`, `invalid_amount`,
-  `invalid_currency`, `duplicate_inv_id` (same tie-breaker as expenses).
+- Other quarantine reasons: `malformed_record`, `missing_inv_id`, `invalid_amount` (non-numeric,
+  NaN or infinite), `invalid_currency`, `duplicate_inv_id` (latest ingest, then file, then the
+  row hash).
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ from __future__ import annotations
 import argparse
 import uuid
 
-from pyspark.sql import Column, DataFrame, SparkSession, Window
+from pyspark.sql import DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
 
 from dq.checks import check_zero_null_eur, row_count_record
@@ -30,10 +31,14 @@ from spark_jobs.common.io import replace_partition, validate_batch_date
 from spark_jobs.common.spark_session import get_lakehouse_root, get_spark_session, join_path
 from spark_jobs.silver.crm_checks import build_result, quarantine_ratio_result
 from spark_jobs.silver.finance_common import (
+    MAX_DUPLICATE_RATE,
     VALID_CURRENCIES,
     add_rate_to_eur,
     corrupt_text,
+    ids_seen_in_other_batches,
     is_corrupt,
+    is_finite,
+    parse_iso_or_eu_date,
     read_silver_table,
     row_hash,
     schema_result,
@@ -61,16 +66,6 @@ EXPECTED_SCHEMA = {
 }
 
 
-def parse_date(col: Column) -> Column:
-    """ISO `YYYY-MM-DD` or European `DD.MM.YYYY`; anything else (or a non-date) gives NULL."""
-    text = F.trim(col)
-    return (
-        F.when(text.rlike(r"^\d{4}-\d{2}-\d{2}$"), F.to_date(text, "yyyy-MM-dd"))
-        .when(text.rlike(r"^\d{2}\.\d{2}\.\d{4}$"), F.to_date(text, "dd.MM.yyyy"))
-        .otherwise(F.lit(None).cast("date"))
-    )
-
-
 def build_invoices(
     bronze: DataFrame, fx: DataFrame, projects: DataFrame, batch_date: str
 ) -> tuple[DataFrame, DataFrame]:
@@ -90,13 +85,13 @@ def build_invoices(
     )
 
     amount = F.col("amount").cast("double")
-    issued_date = parse_date(F.col("issued_at"))
-    paid_date = parse_date(F.col("paid_at"))
+    issued_date = parse_iso_or_eu_date(F.col("issued_at"))
+    paid_date = parse_iso_or_eu_date(F.col("paid_at"))
     reasons = F.array_compact(
         F.array(
             F.when(F.col("_is_corrupt"), F.lit("malformed_record")),
             F.when(F.col("inv_id").isNull() | (F.trim("inv_id") == ""), F.lit("missing_inv_id")),
-            F.when(amount.isNull() | F.isnan(amount), F.lit("invalid_amount")),
+            F.when(~is_finite(amount), F.lit("invalid_amount")),
             F.when(
                 F.col("currency").isNull() | ~F.col("currency").isin(*VALID_CURRENCIES),
                 F.lit("invalid_currency"),
@@ -169,6 +164,10 @@ def run(
     clean, quarantine = clean.cache(), quarantine.cache()
     valid_count, quarantined_count = clean.count(), quarantine.count()
     orphans = quarantine.where(F.array_contains("dq_reasons", "orphan_project_id")).count()
+    duplicates = quarantine.where(F.array_contains("dq_reasons", "duplicate_inv_id")).count()
+    seen_before = ids_seen_in_other_batches(
+        spark, root, INVOICES_SILVER, clean, "inv_id", batch_date
+    )
 
     info = {"run_id": run_id, "batch_date": batch_date, "table_name": INVOICES_SILVER}
     results = [
@@ -187,8 +186,18 @@ def run(
             read_count,
             **info,
         ),
-        quarantine_ratio_result(quarantined_count, read_count, **info),
+        # Duplicates get their own WARN, as for expenses, and stay out of the 8% ratio.
+        quarantine_ratio_result(quarantined_count - duplicates, read_count, **info),
+        build_result(
+            "duplicate_rate",
+            "WARN",
+            duplicates,
+            read_count,
+            failed=read_count > 0 and duplicates / read_count > MAX_DUPLICATE_RATE,
+            **info,
+        ),
         build_result("orphan_project_id", "WARN", orphans, read_count, **info),
+        build_result("cross_batch_duplicate_inv_id", "WARN", seen_before, valid_count, **info),
     ]
 
     # Quarantine and audit first, then the gate, then Silver: a failed gate leaves Silver as it was.

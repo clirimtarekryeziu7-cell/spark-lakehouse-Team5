@@ -11,8 +11,9 @@ from pyspark.sql import Row
 from dq.checks import check_zero_null_eur
 from dq.framework import DQGateFailedError
 from spark_jobs.common.spark_session import join_path
+from spark_jobs.gold import build_department_finance as gold
 from spark_jobs.gold.build_department_finance import build_department_finance
-from spark_jobs.silver import transform_expenses, transform_invoices
+from spark_jobs.silver import transform_expenses, transform_invoices, transform_invoices_expenses
 from spark_jobs.silver.transform_expenses import build_expenses
 from spark_jobs.silver.transform_invoices import build_invoices
 
@@ -31,8 +32,8 @@ INVOICE_SCHEMA = (
 def expense(exp_id="E1", amount="100", currency="USD", expense_date=BATCH, **meta):
     values = dict(
         exp_id=exp_id,
-        department="Data",
-        category="Training",
+        department=meta.pop("department", "Data"),
+        category=meta.pop("category", "Training"),
         amount=amount,
         currency=currency,
         expense_date=expense_date,
@@ -164,6 +165,32 @@ def test_missing_fx_rate_leaves_null_eur_for_the_hard_check(spark):
     assert quarantine.count() == 0
 
 
+def test_unexpected_expense_date_format_is_quarantined_not_a_crash(spark):
+    _, quarantine = expenses_of(spark, expense(expense_date="2026-1-2"))
+    assert reasons(quarantine) == [["invalid_date"]]
+
+
+@pytest.mark.parametrize("amount", ["NaN", "Infinity", "1e400"])
+def test_nan_or_infinite_expense_amount_goes_to_quarantine(spark, amount):
+    _, quarantine = expenses_of(spark, expense(amount=amount))
+    assert reasons(quarantine) == [["invalid_amount"]]
+
+
+def test_unknown_category_goes_to_quarantine(spark):
+    _, quarantine = expenses_of(spark, expense(category="Snacks"))
+    assert reasons(quarantine) == [["invalid_category"]]
+
+
+def test_missing_department_goes_to_quarantine(spark):
+    _, quarantine = expenses_of(spark, expense(department=None))
+    assert reasons(quarantine) == [["missing_department"]]
+
+
+def test_same_file_near_duplicates_keep_the_lower_amount(spark):
+    clean, _ = expenses_of(spark, expense(amount="135.28"), expense(amount="126.52"))
+    assert [r["amount"] for r in clean.collect()] == [126.52]
+
+
 # ---------- silver_invoices ----------
 
 
@@ -210,6 +237,11 @@ def test_unparseable_paid_date_goes_to_quarantine(spark):
     assert reasons(quarantine) == [["invalid_date"]]
 
 
+def test_infinite_invoice_amount_goes_to_quarantine(spark):
+    _, quarantine = invoices_of(spark, invoice(amount="Infinity"))
+    assert reasons(quarantine) == [["invalid_amount"]]
+
+
 def test_duplicate_invoice_is_quarantined(spark):
     clean, quarantine = invoices_of(spark, invoice(amount="100"), invoice(amount="200"))
     assert clean.count() == 1
@@ -217,6 +249,16 @@ def test_duplicate_invoice_is_quarantined(spark):
 
 
 # ---------- shared check and Gold ----------
+
+
+def test_zero_null_eur_check_counts_nan_as_missing(spark):
+    df = spark.createDataFrame(
+        [Row(amount_eur=1.0), Row(amount_eur=float("nan"))], "amount_eur double"
+    )
+    result = check_zero_null_eur(
+        df, "amount_eur", run_id="t", batch_date=BATCH, layer="silver", table_name="x"
+    )
+    assert result.failed_count == 1
 
 
 def test_zero_null_eur_check_fails_on_a_null(spark):
@@ -345,3 +387,75 @@ def test_missing_fx_rate_stops_the_job_before_silver_is_written(spark, tmp_path:
         "table_name = 'silver_invoices' AND check_name = 'zero_null_amount_eur'"
     )
     assert audit.collect()[0]["status"] == "FAIL"
+
+
+def test_same_exp_id_on_another_day_is_warned(spark, tmp_path: Path):
+    root = str(tmp_path)
+    _silver_inputs(spark, root)
+    _delta_bronze(spark, root, "expenses", EXPENSE_SCHEMA, [expense("E1", currency="EUR")])
+    transform_expenses.run(spark, BATCH, root, "day-1")
+    next_day = expense("E1", currency="EUR", expense_date="2026-01-03", _batch_date="2026-01-03")
+    _delta_bronze(spark, root, "expenses", EXPENSE_SCHEMA, [next_day])
+
+    transform_expenses.run(spark, "2026-01-03", root, "day-2")
+
+    audit = _read(spark, root, "dq", "dq_audit_results").where(
+        "check_name = 'cross_batch_duplicate_exp_id' AND batch_date = DATE '2026-01-03'"
+    )
+    assert (audit.collect()[0]["status"], audit.collect()[0]["failed_count"]) == ("WARN", 1)
+
+
+def test_entry_point_still_builds_invoices_when_expenses_fail(spark, tmp_path: Path):
+    root = str(tmp_path)
+    _silver_inputs(spark, root)
+    _delta_bronze(spark, root, "expenses", EXPENSE_SCHEMA, [expense(currency="CZK")])
+    _delta_bronze(spark, root, "invoices", INVOICE_SCHEMA, [invoice()])
+
+    with pytest.raises(DQGateFailedError):
+        transform_invoices_expenses.run(spark, BATCH, root, "run-1")
+
+    assert _read(spark, root, "silver", "silver_invoices").count() == 1
+    assert not (tmp_path / "silver" / "silver_expenses").exists()
+
+
+def test_gold_job_rerun_gives_the_same_mart(spark, tmp_path: Path):
+    root = str(tmp_path)
+    rows = [
+        Row(
+            exp_id="E1",
+            department="Data",
+            category="Training",
+            amount=1.0,
+            currency="EUR",
+            expense_date=date(2026, 1, 2),
+            rate_to_eur=1.0,
+            amount_eur=100.0,
+            _batch_date=date(2026, 1, 2),
+        ),
+        Row(
+            exp_id="E2",
+            department="Sales",
+            category="Hardware",
+            amount=1.0,
+            currency="EUR",
+            expense_date=date(2026, 1, 2),
+            rate_to_eur=1.0,
+            amount_eur=50.0,
+            _batch_date=date(2026, 1, 2),
+        ),
+    ]
+    spark.createDataFrame(rows).write.format("delta").save(
+        join_path(root, "silver", "silver_expenses")
+    )
+
+    gold.run(spark, BATCH, root, "run-1")
+    counts = gold.run(spark, BATCH, root, "run-2")
+
+    mart = _read(spark, root, "gold", "gold_department_finance")
+    audit = _read(spark, root, "dq", "dq_audit_results").where(
+        "table_name = 'gold_department_finance'"
+    )
+    assert counts == {"rows": 2}
+    assert mart.count() == 2
+    assert audit.where("status = 'FAIL'").count() == 0
+    assert {r["run_id"] for r in audit.collect()} == {"run-2"}

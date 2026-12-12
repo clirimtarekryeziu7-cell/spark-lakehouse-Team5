@@ -166,8 +166,22 @@ Unit tests: `tests/test_silver_fx_rates.py`, `tests/test_silver_finance.py` (one
 plus same-`batch_date` re-run tests and a gate test: a missing FX rate stops the job before Silver
 is written).
 
-Still to record: a `spark-submit` run on Docker with the audit rows per day, and the 200-day FX count
-(1,200 rows).
+### 4.1 200-day checks (`2026-01-01` – `2026-07-19`, all landing files)
+
+| Check | Expected | Result |
+| :--- | ---: | :---: |
+| `silver_fx_rates_daily` rows over 200 days (job logic run per day) | 1,200 | 1,200 ✅ |
+| NULL rates / days missing one of the 6 pairs / weekdays forward-filled | 0 / 0 / 0 | 0 / 0 / 0 ✅ |
+| FX source rows (142 weekday files) / unusable rates | 852 / – | 852 / 0 |
+| `exp_id` or `inv_id` appearing in more than one daily file | – | 0 / 0 (dedup per batch is enough) |
+| `expense_date` / `issued_at` not equal to the batch date | – | 0 / 0 (every document has an FX row for its date) |
+| Expense dates not ISO; invoice dates in a third format | – | 0 / 0 |
+| Expense categories / departments seen | 7 / 6 | 7 / 6 (all valid) |
+| Raw expenses → distinct `exp_id`; invoices; orphans; credit notes | 101,491; 62,480 | 101,491 → 92,264; 62,480; 648; 6,250 |
+
+The FX rows come from the job code; the other rows are read straight from the landing files.
+
+Still to record: a `spark-submit` run on Docker with the audit rows per day.
 
 ## 5. CRM (Li)
 

@@ -11,6 +11,7 @@ from datetime import date, datetime, timezone
 from typing import Sequence
 
 from pyspark.sql import DataFrame
+from pyspark.sql import functions as F
 
 from dq.framework import DQCheckResult
 
@@ -155,9 +156,10 @@ def check_zero_null_eur(
     table_name: str,
     severity: str = "ERROR",
 ) -> DQCheckResult:
-    """Hard check: no NULL EUR amount after FX conversion (`failed_count` = NULL rows)."""
+    """Hard check: no NULL (or NaN) EUR amount after FX conversion (`failed_count` = such rows)."""
     total_count = df.count()
-    failed_count = df.filter(df[eur_column].isNull()).count() if total_count else 0
+    missing = df[eur_column].isNull() | F.isnan(df[eur_column])
+    failed_count = df.filter(missing).count() if total_count else 0
     return DQCheckResult(
         run_id=run_id,
         batch_date=_parse_batch_date(batch_date),

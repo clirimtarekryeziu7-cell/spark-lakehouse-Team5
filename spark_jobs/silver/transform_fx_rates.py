@@ -5,9 +5,11 @@ Weekend and holiday days take the last known rate (LOCF) and are flagged `is_for
 Only rates dated on or before the batch date are used, so nothing leaks from the future.
 
 Rows of the batch that cannot be used go to silver_quarantine/fx_rates with `dq_reasons`:
-`malformed_record`, `invalid_rate` (missing, non-numeric or <= 0) and `duplicate_fx_rate`
-(an extra copy of the same date and pair). When a day's rate is quarantined, forward-fill gives
-that pair the previous rate; the `missing_weekday_rate` WARN makes that visible.
+`malformed_record`, `invalid_date` (`rate_date` not `YYYY-MM-DD`), `invalid_rate` (missing,
+non-numeric, NaN, infinite or <= 0) and `duplicate_fx_rate` (an extra copy of the same date and
+pair). When a day's rate is quarantined, forward-fill gives that pair the previous rate; the
+`fx_bad_rates` and `missing_weekday_rate` WARNs make that visible. A pair with no usable rate at all
+fails the `expected_pairs` ERROR check.
 Reference: docs/STUDENT_ASSIGNMENT.md (Sections 3.4, 4.2.B.3) and docs/SANITY_CHECKS.md.
 """
 
@@ -26,7 +28,10 @@ from spark_jobs.common.io import replace_partition, validate_batch_date
 from spark_jobs.common.spark_session import get_lakehouse_root, get_spark_session, join_path
 from spark_jobs.silver.crm_checks import build_result, quarantine_ratio_result
 from spark_jobs.silver.finance_common import (
+    EXPECTED_FX_PAIRS,
     is_corrupt,
+    is_finite,
+    parse_iso_date,
     row_hash,
     schema_result,
     unique_key_violations,
@@ -52,7 +57,8 @@ def _checked(bronze: DataFrame) -> DataFrame:
     reasons = F.array_compact(
         F.array(
             F.when(is_corrupt(bronze), F.lit("malformed_record")),
-            F.when(rate.isNull() | (rate <= 0), F.lit("invalid_rate")),
+            F.when(parse_iso_date(F.col("rate_date")).isNull(), F.lit("invalid_date")),
+            F.when(~is_finite(rate) | (rate <= 0), F.lit("invalid_rate")),
         )
     )
     # Latest ingest wins; the row hash breaks the tie between copies from the same file and load.
@@ -91,9 +97,10 @@ def build_fx_quarantine(bronze: DataFrame, batch_date: str) -> DataFrame:
 def build_fx_rates_daily(bronze: DataFrame, batch_date: str) -> DataFrame:
     """One row per currency pair for `batch_date`, forward-filled from the latest earlier rate."""
     as_of = F.to_date(F.lit(batch_date))
-    checked = _checked(bronze)
+    # Only batches delivered up to this date: a re-run never sees a later correction.
+    checked = _checked(bronze.where(F.col("_batch_date") <= as_of))
     rates = checked.where(F.col("_valid") & (F.col("_rn") == 1)).select(
-        F.to_date("rate_date").alias("calendar_date"),
+        parse_iso_date(F.col("rate_date")).alias("calendar_date"),
         *PAIR,
         F.col("rate").cast("double").alias("rate_raw"),
     )
@@ -147,6 +154,10 @@ def run(
     out = build_fx_rates_daily(bronze, batch_date).cache()
     out_count = out.count()
 
+    present = {
+        (r["currency_from"], r["currency_to"]) for r in out.where("rate IS NOT NULL").collect()
+    }
+    missing_pairs = len(set(EXPECTED_FX_PAIRS) - present)
     is_weekday = date.fromisoformat(batch_date).weekday() < 5
     filled_on_weekday = out.where("is_forward_filled").count() if is_weekday else 0
     info = {"run_id": run_id, "batch_date": batch_date, "table_name": FX_RATES_SILVER}
@@ -161,6 +172,7 @@ def run(
             out_count,
             **info,
         ),
+        build_result("expected_pairs", "ERROR", missing_pairs, len(EXPECTED_FX_PAIRS), **info),
         build_result(
             "row_reconciliation",
             "ERROR",

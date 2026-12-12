@@ -11,7 +11,53 @@ from spark_jobs.common.spark_session import join_path
 from spark_jobs.silver.crm_checks import build_result
 
 VALID_CURRENCIES = ("EUR", "USD", "CZK")
+# fx_rates delivers every ordered pair of the three currencies (6 pairs a day).
+EXPECTED_FX_PAIRS = tuple((a, b) for a in VALID_CURRENCIES for b in VALID_CURRENCIES if a != b)
+VALID_EXPENSE_CATEGORIES = (
+    "Cloud Infrastructure",
+    "Software Licenses",
+    "Travel & Lodging",
+    "Training",
+    "Hardware",
+    "Office & Events",
+    "Subcontractors",
+)
+MAX_DUPLICATE_RATE = 0.15  # expenses have 6-10.5% duplicates a day by design
 NULL_MARKER = "\u0000NULL"
+ISO_DATE = r"^\d{4}-\d{2}-\d{2}$"
+EU_DATE = r"^\d{2}\.\d{2}\.\d{4}$"
+
+
+def parse_iso_date(col: Column) -> Column:
+    """`YYYY-MM-DD` to DATE; anything else gives NULL instead of failing the job.
+
+    The regex comes first because Spark's default parser policy raises on some inputs
+    (e.g. `2026-1-2`) rather than returning NULL.
+    """
+    text = F.trim(col)
+    return F.when(text.rlike(ISO_DATE), F.to_date(text, "yyyy-MM-dd")).otherwise(
+        F.lit(None).cast("date")
+    )
+
+
+def parse_iso_or_eu_date(col: Column) -> Column:
+    """`YYYY-MM-DD` or `DD.MM.YYYY` to DATE; anything else gives NULL."""
+    text = F.trim(col)
+    return (
+        F.when(text.rlike(ISO_DATE), F.to_date(text, "yyyy-MM-dd"))
+        .when(text.rlike(EU_DATE), F.to_date(text, "dd.MM.yyyy"))
+        .otherwise(F.lit(None).cast("date"))
+    )
+
+
+def is_finite(col: Column) -> Column:
+    """True for a real number: not NULL, NaN or +/-Infinity (`"1e400"` casts to Infinity)."""
+    return (
+        col.isNotNull()
+        & ~F.isnan(col)
+        & (col != F.lit(float("inf")))
+        & (col != F.lit(float("-inf")))
+    )
 
 
 def read_silver_table(spark: SparkSession, root: str, table: str) -> DataFrame:
@@ -85,3 +131,23 @@ def schema_result(
 def unique_key_violations(df: DataFrame, *keys: str) -> int:
     """Number of rows beyond the first for each key (0 when the key is unique)."""
     return df.count() - df.select(*keys).distinct().count()
+
+
+def ids_seen_in_other_batches(
+    spark: SparkSession, root: str, table: str, df: DataFrame, key: str, batch_date: str
+) -> int:
+    """How many of this batch's keys already exist in another `_batch_date` of the Silver table.
+
+    Dedup runs within one batch (ids embed the date); this WARN shows if that assumption breaks.
+    """
+    path = join_path(root, "silver", table)
+    if not path_exists(spark, path):
+        return 0
+    others = (
+        spark.read.format("delta")
+        .load(path)
+        .where(F.col("_batch_date") != F.to_date(F.lit(batch_date)))
+        .select(key)
+        .distinct()
+    )
+    return df.join(others, on=key, how="left_semi").count()

@@ -3,13 +3,15 @@
 Reads bronze/expenses for one batch date and replaces that partition of silver/silver_expenses.
 
 - Quarantine (`silver_quarantine/expenses`, with `dq_reasons`): `malformed_record`,
-  `missing_exp_id`, `invalid_amount`, `invalid_currency`, `invalid_date` (`expense_date` not
-  `YYYY-MM-DD`), and `duplicate_exp_id` for the extra copies.
+  `missing_exp_id`, `missing_department`, `invalid_category` (not one of the 7 in the assignment),
+  `invalid_amount` (non-numeric, NaN or infinite), `invalid_currency`, `invalid_date`
+  (`expense_date` not `YYYY-MM-DD`), and `duplicate_exp_id` for the extra copies.
 - Dedup (docs/architecture.md §4): among the batch's valid rows sharing an `exp_id`, keep the
-  latest `_ingested_at`, then the greatest `_source_file`, then the greatest `_row_hash` (SHA-256 of
-  the raw values). The source repeats an `exp_id` inside one file with different amounts, so the
-  hash is what makes the same row win on every re-run. Scope is one batch: ids embed the date and
-  no id appears in two daily files of the 14-day slice.
+  latest `_ingested_at`, then the greatest `_source_file`, then the lowest `amount` (never overstate
+  cost, as HR does for timesheets), then the greatest `_row_hash` (SHA-256 of the raw values). The
+  source repeats an `exp_id` inside one file with different amounts, so these last two keys decide,
+  and the same row wins on every re-run. Scope is one batch: ids embed the date, and the
+  `cross_batch_duplicate_exp_id` WARN shows if an id ever reappears on another day.
 - EUR: `amount_eur = amount * rate`, using `silver_fx_rates_daily` on `expense_date` (EUR = 1.0).
   A missing rate leaves `amount_eur` NULL, so the hard `zero_null_amount_eur` check stops the run.
 """
@@ -28,10 +30,15 @@ from spark_jobs.common.io import replace_partition, validate_batch_date
 from spark_jobs.common.spark_session import get_lakehouse_root, get_spark_session, join_path
 from spark_jobs.silver.crm_checks import build_result, quarantine_ratio_result
 from spark_jobs.silver.finance_common import (
+    MAX_DUPLICATE_RATE,
     VALID_CURRENCIES,
+    VALID_EXPENSE_CATEGORIES,
     add_rate_to_eur,
     corrupt_text,
+    ids_seen_in_other_batches,
     is_corrupt,
+    is_finite,
+    parse_iso_date,
     read_silver_table,
     row_hash,
     schema_result,
@@ -41,7 +48,6 @@ from spark_jobs.silver.transform_fx_rates import FX_RATES_SILVER
 
 EXPENSES_SILVER = "silver_expenses"
 QUARANTINE_NAME = "expenses"
-MAX_DUPLICATE_RATE = 0.15  # the source has 6-10.5% duplicates per day by design
 RAW_COLUMNS = ["exp_id", "department", "category", "amount", "currency", "expense_date"]
 EXPECTED_SCHEMA = {
     "exp_id": "string",
@@ -64,12 +70,20 @@ def build_expenses(
     batch = bronze.where(F.col("_batch_date") == as_of)
 
     amount = F.col("amount").cast("double")
-    expense_date = F.to_date("expense_date", "yyyy-MM-dd")
+    expense_date = parse_iso_date(F.col("expense_date"))
     reasons = F.array_compact(
         F.array(
             F.when(is_corrupt(batch), F.lit("malformed_record")),
             F.when(F.col("exp_id").isNull() | (F.trim("exp_id") == ""), F.lit("missing_exp_id")),
-            F.when(amount.isNull() | F.isnan(amount), F.lit("invalid_amount")),
+            F.when(
+                F.col("department").isNull() | (F.trim("department") == ""),
+                F.lit("missing_department"),
+            ),
+            F.when(
+                F.col("category").isNull() | ~F.col("category").isin(*VALID_EXPENSE_CATEGORIES),
+                F.lit("invalid_category"),
+            ),
+            F.when(~is_finite(amount), F.lit("invalid_amount")),
             F.when(
                 F.col("currency").isNull() | ~F.col("currency").isin(*VALID_CURRENCIES),
                 F.lit("invalid_currency"),
@@ -83,7 +97,10 @@ def build_expenses(
         .withColumn("_row_hash", row_hash(*RAW_COLUMNS))
     )
     by_exp_id = Window.partitionBy("exp_id", "_valid").orderBy(
-        F.col("_ingested_at").desc(), F.col("_source_file").desc(), F.col("_row_hash").desc()
+        F.col("_ingested_at").desc(),
+        F.col("_source_file").desc(),
+        amount.asc(),
+        F.col("_row_hash").desc(),
     )
     checked = checked.withColumn("_rn", F.row_number().over(by_exp_id)).withColumn(
         "dq_reasons",
@@ -134,6 +151,9 @@ def run(
     clean, quarantine = clean.cache(), quarantine.cache()
     valid_count, quarantined_count = clean.count(), quarantine.count()
     duplicates = quarantine.where(F.array_contains("dq_reasons", "duplicate_exp_id")).count()
+    seen_before = ids_seen_in_other_batches(
+        spark, root, EXPENSES_SILVER, clean, "exp_id", batch_date
+    )
 
     info = {"run_id": run_id, "batch_date": batch_date, "table_name": EXPENSES_SILVER}
     results = [
@@ -162,6 +182,7 @@ def run(
             failed=read_count > 0 and duplicates / read_count > MAX_DUPLICATE_RATE,
             **info,
         ),
+        build_result("cross_batch_duplicate_exp_id", "WARN", seen_before, valid_count, **info),
     ]
 
     # Quarantine and audit first, then the gate, then Silver: a failed gate leaves Silver as it was.
