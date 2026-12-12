@@ -181,7 +181,25 @@ is written).
 
 The FX rows come from the job code; the other rows are read straight from the landing files.
 
-Still to record: a `spark-submit` run on Docker with the audit rows per day.
+### 4.2 Docker run on Delta (14-day slice, measured 2026-12-12)
+
+On the local Docker stack with the real Bronze Delta tables (`lakehouse/`), one driver inside the
+`spark-master` container (`python3`, `SPARK_MASTER_URL=local[2]`) called each job's `run()` in DAG
+order: `transform_clients` and `transform_projects` once, then for each day `2026-01-01` –
+`2026-01-14` `transform_fx_rates` and `transform_invoices_expenses`, then a re-run of `2026-01-05`,
+then `build_department_finance`.
+
+| Check | Expected | Result |
+| :--- | ---: | :---: |
+| `silver_fx_rates_daily` / `silver_expenses` / `silver_invoices` rows | 84 / 6,552 / 4,402 | 84 / 6,552 / 4,402 ✅ |
+| Quarantine `fx_rates` / `expenses` / `invoices` | 0 / 639 / 43 | 0 / 639 / 43 ✅ |
+| Row counts after re-running `2026-01-05` | unchanged | unchanged ✅ |
+| `gold_department_finance` rows | 42 | 42 ✅ |
+| Finance rows in `dq_audit_results` (9 FX, 9 expenses, 11 invoices checks a day; 8 Gold) | 414 | 414 ✅ |
+| Audit status | no FAIL | all PASS except `orphan_project_id` WARN on 13 days (1 day had no orphan) ✅ |
+
+Not yet run: the Airflow DAG end to end (the CRM `transform_projects` task still has to be wired
+before `transform_invoices_expenses`), and the 200-day backfill on Delta.
 
 ## 5. CRM (Li)
 
