@@ -93,16 +93,31 @@ with DAG(
         )
         # TODO: Replace placeholders with actual Silver PySpark tasks.
         transform_employees_scd2_todo = EmptyOperator(task_id="transform_employees_scd2_todo")
-        transform_fx_rates_todo = EmptyOperator(task_id="transform_fx_rates_todo")
+        transform_fx_rates = BashOperator(
+            task_id="transform_fx_rates",
+            bash_command=(
+                'spark-submit --master "${SPARK_MASTER_URL:-spark://spark-master:7077}" '
+                "/opt/workspace/spark_jobs/silver/transform_fx_rates.py "
+                '--batch-date "{{ ds }}" --run-id "{{ run_id }}"'
+            ),
+        )
 
         # Facts & Surveys (depend on conformed dimensions / FX rates)
         transform_timesheets_todo = EmptyOperator(task_id="transform_timesheets_todo")
-        transform_invoices_expenses_todo = EmptyOperator(task_id="transform_invoices_expenses_todo")
+        # Needs silver_projects (CRM) as well as FX; add that edge when its task is wired.
+        transform_invoices_expenses = BashOperator(
+            task_id="transform_invoices_expenses",
+            bash_command=(
+                'spark-submit --master "${SPARK_MASTER_URL:-spark://spark-master:7077}" '
+                "/opt/workspace/spark_jobs/silver/transform_invoices_expenses.py "
+                '--batch-date "{{ ds }}" --run-id "{{ run_id }}"'
+            ),
+        )
         transform_crm_events_todo = EmptyOperator(task_id="transform_crm_events_todo")
         transform_surveys_todo = EmptyOperator(task_id="transform_surveys_todo")
 
         transform_employees_scd2_todo >> transform_timesheets_todo
-        transform_fx_rates_todo >> transform_invoices_expenses_todo
+        transform_fx_rates >> transform_invoices_expenses
         transform_clients >> transform_crm_events_todo
 
     # TODO: Wire Silver DQ gate (SCD2 no-overlap, zero NULL EUR amounts, quarantine warn ratio).
@@ -111,7 +126,14 @@ with DAG(
     with TaskGroup(group_id="gold_marts") as gold_marts:
         # TODO: Replace placeholders with parallel Gold mart PySpark tasks.
         gold_project_profitability_todo = EmptyOperator(task_id="gold_project_profitability_todo")
-        gold_department_finance_todo = EmptyOperator(task_id="gold_department_finance_todo")
+        gold_department_finance = BashOperator(
+            task_id="gold_department_finance",
+            bash_command=(
+                'spark-submit --master "${SPARK_MASTER_URL:-spark://spark-master:7077}" '
+                "/opt/workspace/spark_jobs/gold/build_department_finance.py "
+                '--batch-date "{{ ds }}" --run-id "{{ run_id }}"'
+            ),
+        )
         gold_client_engagement_todo = EmptyOperator(task_id="gold_client_engagement_todo")
         gold_hr_enps_analytics_todo = EmptyOperator(task_id="gold_hr_enps_analytics_todo")
         gold_employee_churn_features_todo = EmptyOperator(

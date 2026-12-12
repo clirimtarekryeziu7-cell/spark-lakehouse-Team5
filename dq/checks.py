@@ -155,8 +155,21 @@ def check_zero_null_eur(
     table_name: str,
     severity: str = "ERROR",
 ) -> DQCheckResult:
-    """TODO: Verify zero NULL EUR amounts after FX conversion (invoices & expenses)."""
-    raise NotImplementedError("TODO: Implement check_zero_null_eur in dq/checks.py")
+    """Hard check: no NULL EUR amount after FX conversion (`failed_count` = NULL rows)."""
+    total_count = df.count()
+    failed_count = df.filter(df[eur_column].isNull()).count() if total_count else 0
+    return DQCheckResult(
+        run_id=run_id,
+        batch_date=_parse_batch_date(batch_date),
+        layer=layer,
+        table_name=table_name,
+        check_name=f"zero_null_{eur_column}",
+        severity=severity.upper(),
+        status=_status(failed_count > 0, severity),
+        failed_count=failed_count,
+        total_count=total_count,
+        checked_at=datetime.now(timezone.utc),
+    )
 
 
 def check_quarantine_ratio(
