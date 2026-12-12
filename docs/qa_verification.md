@@ -15,7 +15,7 @@
 | HR | `silver_employees_scd2`, `silver_timesheets` (+ quarantine) | Hnin | Not started |
 | eNPS | `silver_survey_responses`, `silver_survey_answers` (+ quarantine) | Hnin | Not started |
 | Finance | `silver_fx_rates_daily`, `silver_invoices`, `silver_expenses` | Cli | FX done (PR #4); invoices and expenses not started |
-| CRM | `silver_clients`, `silver_crm_events` + skew evidence | Li | |
+| CRM | `silver_clients`, `silver_projects`, `silver_crm_events` + skew evidence | Li | Done — verified on 14-day slice and 200 days |
 | Gold | `gold_hr_enps_analytics`, `gold_employee_churn_features` (+ `gold_hr_attrition`, `gold_survey_comments`) | Hnin | Not started |
 | Gold | `gold_project_profitability` | _TBD_ | |
 | Gold | `gold_department_finance` | _TBD_ | |
@@ -151,7 +151,91 @@ _Not started._ To record: 746 responses, 18 quarantined answers, 40 blank commen
 - `silver_invoices`, `silver_expenses`: not started.
 
 ## 5. CRM (Li)
-_Owner to fill._
+
+Measured 2026-12-03 on the Docker setup, with the code committed together with this update (on top of `dcd1efc`).
+
+### 5.1 14-day reconciliation (`2026-01-01` – `2026-01-14`)
+
+On the real Bronze, in a one-off `spark-master` container with `spark-submit --master local[2]`:
+
+```bash
+J=/opt/workspace/spark_jobs/silver
+spark-submit $J/run_crm_range.py --start-date 2026-01-01 --end-date 2026-01-14
+spark-submit $J/transform_projects.py --batch-date 2026-01-05
+# counted ("before"), then re-ran the same date and counted again ("after"):
+spark-submit $J/transform_crm_events.py --batch-date 2026-01-05
+spark-submit $J/transform_projects.py --batch-date 2026-01-05
+```
+
+(`spark-submit` is `/opt/spark/bin/spark-submit`, with `PYTHONPATH=/opt/workspace`.)
+
+| Check | Expected (SANITY_CHECKS) | Result |
+| :--- | ---: | :---: |
+| `silver_clients` rows | 300 | 300 ✅ |
+| `silver_projects` rows / quarantined | 800 / – | 800 / 0 ✅ |
+| `silver_crm_events` rows / quarantined | 42,507 raw | 42,507 / 0 ✅ |
+| Distinct `event_id` | – | 42,507 ✅ |
+| `VIP_CORP_001` events | 19,151 (45.05%) | 19,151 (45.05%) ✅ |
+| Events quarantined as `unknown_client_id` | – | 0 |
+
+Typed payload columns: `latency_ms` 12,011, `severity` 6,808, `arr_delta_eur` 4,176, `path` 14,563,
+`meeting_type` 4,949 non-null rows.
+
+**Idempotency (re-run of `2026-01-05`):**
+
+| Count | Before | After |
+| :--- | ---: | ---: |
+| `silver_crm_events`, all dates | 42,507 | 42,507 |
+| `silver_crm_events`, `2026-01-05` | 2,985 | 2,985 |
+| `silver_quarantine/crm_events` | 0 | 0 |
+| `silver_projects` / its quarantine | 800 / 0 | 800 / 0 |
+| Audit rows `silver_crm_events` (9 per day × 14), all PASS | 126 | 126 |
+| Audit rows `silver_projects` (4 × 2 batch dates), all PASS | 8 | 8 |
+
+### 5.2 200-day check (`2026-01-01` – `2026-07-19`)
+
+Isolated root, on the Docker cluster:
+
+```bash
+R=/opt/workspace/lakehouse/_verify_crm200
+spark-submit --master spark://spark-master:7077 /opt/workspace/spark_jobs/bronze/run_bronze_range.py \
+  --start-date 2026-01-01 --end-date 2026-07-19 --lakehouse-root $R
+spark-submit --master spark://spark-master:7077 /opt/workspace/spark_jobs/silver/run_crm_range.py \
+  --start-date 2026-01-01 --end-date 2026-07-19 --lakehouse-root $R
+```
+
+The directory already held an earlier CRM load, so this run also replaced existing partitions. The CRM Silver step
+(200 days) took 791 s.
+
+| Check | Expected (SANITY_CHECKS §1.C) | Result |
+| :--- | ---: | :---: |
+| `crm_events` Bronze → Silver / quarantined | 601,497 | 601,497 / 0 ✅ |
+| Distinct `event_id` | – | 601,497 ✅ |
+| `VIP_CORP_001` share | ~45% | 270,855 (45.03%) ✅ |
+| `silver_projects` rows / quarantined | 800 / – | 800 / 0 ✅ |
+| Typed columns: `latency_ms` / `severity` / `arr_delta_eur` / `path` / `meeting_type` | – | 168,302 / 95,997 / 60,453 / 205,027 / 71,718 |
+| Audit rows `silver_crm_events` (9 per day × 200) | – | 1,800, all PASS |
+| Audit rows `silver_projects` | – | 4, all PASS |
+
+So no event had an unknown client, a badly typed numeric value or a missing payload field in the 200 days.
+
+### 5.3 Tests
+
+`docker compose run --rm spark-master pytest -q`: 25 passed.
+
+| Test | Covers |
+| :--- | :--- |
+| `tests/test_crm_events_pipeline.py` | Payload typing, client join, unknown client quarantined (and not winning dedup over a valid copy), badly typed and missing payload fields (WARN, row kept), quarantine reasons (malformed, missing client, bad type / timestamp / payload, duplicate `event_id`), deterministic tie, raw timestamp kept, no row lost, audit rows, re-run idempotency |
+| `tests/test_silver_projects.py` | Typing, quarantine reasons (unknown client, bad budget / status, missing id, duplicate), audit rows, re-run idempotency |
+
+### 5.4 Skew evidence
+Method, before/after metrics, limits and Spark UI screenshots: [`architecture.md` §5](./architecture.md).
+
+### 5.5 Notes
+- The new `silver_crm_events` schema differs from an earlier local prototype; an existing table with the old schema has
+  to be removed or moved aside before the first run.
+- `silver_projects` is now available; consumers that read `bronze/projects` can switch to it.
+- Not covered here: `gold_client_engagement`, CRM reporting view and DAG wiring.
 
 ## 6. Gold, Orchestration & Reporting
 _Owners to fill._
