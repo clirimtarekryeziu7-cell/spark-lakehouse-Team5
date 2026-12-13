@@ -14,17 +14,17 @@
 | Bronze | Ingest all 10 datasets, metadata cols, idempotent | Hnin | Done — verified on 14-day slice |
 | HR | `silver_employees_scd2`, `silver_timesheets` (+ quarantine) | Hnin | Done — verified on 14-day slice; 200-day run in §7 (pending) |
 | eNPS | `silver_survey_responses`, `silver_survey_answers` (+ quarantine) | Hnin | Not started |
-| Finance | `silver_fx_rates_daily`, `silver_invoices`, `silver_expenses` (+ quarantine), `gold_department_finance` | Cli | Silver done — 14-day slice matches SANITY_CHECKS; Gold expense metrics verified; headcount/utilization built and unit-tested, real-data run pending |
+| Finance | `silver_fx_rates_daily`, `silver_invoices`, `silver_expenses` (+ quarantine), `gold_department_finance` | Cli | Silver done — 14-day slice matches SANITY_CHECKS; Gold verified on 14-day slice in Docker (§4.3) |
 | CRM | `silver_clients`, `silver_projects`, `silver_crm_events` + skew evidence | Li | Done — verified on 14-day slice and 200 days |
 | Gold | `gold_hr_enps_analytics`, `gold_employee_churn_features` (+ `gold_hr_attrition`, `gold_survey_comments`) | Hnin | Not started |
-| Gold | `gold_project_profitability` (+ `_summary`) | Cli | Built and unit-tested; real-data run pending |
-| Gold | `gold_department_finance` | Cli | Expense metrics verified; headcount & billable utilization built and unit-tested, real-data run pending |
+| Gold | `gold_project_profitability` (+ `_summary`) | Cli | Done — verified on 14-day slice in Docker (§4.3); 200-day run pending |
+| Gold | `gold_department_finance` | Cli | Done — incl. headcount & utilization, verified on 14-day slice in Docker (§4.3); 200-day run pending |
 | Gold | `gold_client_engagement` | Li | |
 | DQ | DQ gate tasks (`dq_bronze_gate`, `dq_silver_gate`, `dq_gold_gate`) wiring | _TBD_ | |
 | Orchestration | DAG wiring, backfill idempotency | _TBD_ | |
 | Reporting | View 2 (HR, Attrition & eNPS) | Hnin | Not started |
 | Reporting | View 4 (Pipeline & Data Quality) | Hnin | Not started |
-| Reporting | View 1 (Finance & Project Profitability) | Cli | |
+| Reporting | View 1 (Finance & Project Profitability) | Cli | Built; smoke-tested (`tests/test_reporting_finance.py`) |
 | Reporting | View 3 (CRM Client Engagement) | Li | |
 | Docs | `architecture.md` §1 diagram & §7, README | _TBD_ | |
 | Bonus | Churn model (ROC-AUC + feature importance) | Hnin | Not started |
@@ -256,6 +256,33 @@ then `build_department_finance`.
 
 Not yet run: the Airflow DAG end to end (the CRM `transform_projects` task still has to be wired
 before `transform_invoices_expenses`), and the 200-day backfill on Delta.
+
+### 4.3 Finance Gold on real data (14-day slice, Docker, measured 2026-12-13)
+
+On the same lakehouse as §4.2, after building HR Silver (`transform_employees_scd2.py --batch-date
+2026-01-14`, then `transform_timesheets.py` for each day `2026-01-01` – `2026-01-14`), with
+`spark-submit --master local[2]` in the `spark-master` container:
+
+```bash
+J=/opt/workspace/spark_jobs/gold
+spark-submit $J/build_project_profitability.py --batch-date 2026-01-14
+spark-submit $J/build_department_finance.py --batch-date 2026-01-14
+```
+
+| Check | Expected | Result |
+| :--- | ---: | :---: |
+| HR Silver inputs: SCD2 versions / current; timesheet partitions | – | 1,204 / 1,200; 14 ✅ |
+| `gold_project_profitability` / `_summary` rows | one row per project-month / per project | 800 / 800 (all 14 days are in 2026-01) ✅ |
+| Net revenue = `SUM(silver_invoices.amount_eur)` | 25,261,743 | 25,261,743 (28,357,223 invoiced − 3,095,480 from 450 credit notes) ✅ |
+| Billable hours = `SUM(silver_timesheets.hours)` | 82,944 | 82,944 ✅ |
+| Timesheets with no / more than one SCD2 version | 0 / 0 of 26,711 | 0 / 0 ✅ |
+| Labour cost (point-in-time) / gross margin | – | 4,381,633 / 20,880,110 |
+| `gross_margin_pct` NULL (net revenue ≤ 0) | – | 27 projects (25 with negative net) |
+| `gold_department_finance` rows; `SUM(expense_count)` | 42; 6,552 | 42; 6,552 ✅ |
+| Headcount and utilization filled | all 42 rows | 42 ✅ |
+| Available hours, e.g. Consulting | 318 × 10 weekdays × 8 = 25,440 | 25,440 ✅ |
+| Billable utilization by department | ≤ 100% | 82.7% (Operations) – 88.0% (Consulting) ✅ |
+| Gold audit status | no FAIL | no FAIL. WARN: `budget_overrun` on 1 of 800 projects (a business signal) ✅ |
 
 ## 5. CRM (Li)
 
