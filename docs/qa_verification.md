@@ -19,11 +19,13 @@
 | Gold | `gold_hr_enps_analytics`, `gold_employee_churn_features` (+ `gold_hr_attrition`, `gold_survey_comments`) | Hnin | Not started |
 | Gold | `gold_project_profitability` (+ `_summary`) | Cli | Built and unit-tested; real-data run pending |
 | Gold | `gold_department_finance` | Cli | Expense metrics verified; headcount & billable utilization built and unit-tested, real-data run pending |
-| Gold | `gold_client_engagement` | _TBD_ | |
+| Gold | `gold_client_engagement` | Li | |
 | DQ | DQ gate tasks (`dq_bronze_gate`, `dq_silver_gate`, `dq_gold_gate`) wiring | _TBD_ | |
 | Orchestration | DAG wiring, backfill idempotency | _TBD_ | |
 | Reporting | View 2 (HR, Attrition & eNPS) | Hnin | Not started |
-| Reporting | Views 1, 3, 4 | _TBD_ | |
+| Reporting | View 4 (Pipeline & Data Quality) | Hnin | Not started |
+| Reporting | View 1 (Finance & Project Profitability) | Cli | |
+| Reporting | View 3 (CRM Client Engagement) | Li | |
 | Docs | `architecture.md` §1 diagram & §7, README | _TBD_ | |
 | Bonus | Churn model (ROC-AUC + feature importance) | Hnin | Not started |
 
