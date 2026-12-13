@@ -19,8 +19,9 @@ Per `batch_date` (the 200-day data has no `ts_id` in more than one daily batch, 
    two commits: if the second fails, re-run the date.
 4. **DQ** (written to `dq_audit_results`, ERROR checks before any write): row reconciliation
    (every Bronze row comes out exactly once), expected schema, not-null and unique `ts_id`;
-   quarantine ratio (> 8%), duplicate rate (> 5%), zombie timesheets (> 0) and `ts_id`s
-   already in another Silver batch (> 0) as WARN; `row_count` INFO.
+   quarantine ratio (> 8%), duplicate rate (> 5%), zombie timesheets (> 0), unknown
+   employees / projects (> 0) and `ts_id`s already in another Silver batch (> 0) as WARN;
+   `row_count` INFO.
 
 Requires `silver_employees_scd2` and `silver_projects` first. (DAG wiring is still to do: Phase 5.)
 """
@@ -304,6 +305,20 @@ def run(
                 table_name=TABLE_NAME,
                 **common,
             ),
+            # Orphans get their own counts: `quarantine_ratio` WARNs every day, so it would
+            # hide a spike.
+            *[
+                check_rate(
+                    evaluated.filter(
+                        ~is_duplicate & F.array_contains("dq_reasons", reason)
+                    ).count(),
+                    raw_count - duplicate_count,
+                    check_name=reason,
+                    table_name=TABLE_NAME,
+                    **common,
+                )
+                for reason in ("unknown_emp_id", "unknown_project_id")
+            ],
         ]
         write_audit_results(spark, results, audit_path)
         enforce_dq_gate(results)  # raises before the partition is replaced

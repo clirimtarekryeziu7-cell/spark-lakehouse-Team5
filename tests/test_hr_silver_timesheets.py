@@ -185,6 +185,8 @@ def test_audit_checks_and_gate(spark, lakehouse: Path) -> None:
         "duplicate_rate",
         "zombie_timesheets",
         "cross_batch_duplicate_ts_id",
+        "unknown_emp_id",
+        "unknown_project_id",
     }
     for name in ("row_reconciliation", "expected_schema", "not_null_ts_id", "unique_ts_id"):
         assert d1[name].status == "PASS"
@@ -192,6 +194,9 @@ def test_audit_checks_and_gate(spark, lakehouse: Path) -> None:
     # All quarantined rows (6 rule violations + 4 duplicate copies) / all 15 Bronze rows.
     assert (d1["quarantine_ratio"].failed_count, d1["quarantine_ratio"].total_count) == (10, 15)
     assert d1["zombie_timesheets"].status == "PASS"
+    for name in ("unknown_emp_id", "unknown_project_id"):  # T10 and T9, of 11 kept entries
+        assert (d1[name].status, d1[name].failed_count, d1[name].total_count) == ("WARN", 1, 11)
+        assert (by_day[D2][name].status, by_day[D2][name].failed_count) == ("PASS", 0)
 
     assert (
         by_day[D2]["zombie_timesheets"].status,
