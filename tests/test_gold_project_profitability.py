@@ -40,11 +40,11 @@ def employees(spark, *versions):
 
 
 def timesheets(spark, *rows):
-    """(ts_id, emp_id, project_id, work_date, hours)."""
+    """(ts_id, emp_id, project_id, work_date, hours[, _batch_date]); batch defaults to work_date."""
     return spark.createDataFrame(
         [
-            Row(ts_id=i, emp_id=e, project_id=p, work_date=w, hours=h, _batch_date=w)
-            for i, e, p, w, h in rows
+            Row(ts_id=i, emp_id=e, project_id=p, work_date=w, hours=h, _batch_date=(b or [w])[0])
+            for i, e, p, w, h, *b in rows
         ]
     )
 
@@ -237,6 +237,67 @@ def test_checks_pass_on_clean_data_and_flag_a_missing_rate(spark):
     assert "not_null_labor_cost_eur" not in failed  # cost is NULL-free, so the join check matters
 
 
+def test_negative_or_tiny_net_revenue_gives_null_margin_pct(spark):
+    ts = timesheets(spark, ("T1", "E1", "P1", date(2026, 1, 5), 20.0))  # 1,000
+    inv = invoices(
+        spark,
+        ("I1", "P1", -500.0, date(2026, 1, 5)),  # credit-only month: net -500
+        ("I2", "P2", 0.1, date(2026, 1, 5)),
+        ("I3", "P2", 0.2, date(2026, 1, 6)),
+        ("I4", "P2", -0.3, date(2026, 1, 7)),  # net is float residue, not 0.0
+    )
+    rows = mart(spark, inv, ts, one_employee(spark), projects(spark, ("P1", 1.0), ("P2", 1.0)))
+    loss = rows[("P1", "2026-01")]
+    assert loss["gross_margin_eur"] == -1500.0
+    assert loss["gross_margin_pct"] is None  # not +300%
+    assert rows[("P2", "2026-01")]["gross_margin_pct"] is None
+
+
+def test_same_ts_id_in_two_batches_is_not_an_scd2_overlap(spark):
+    ts = timesheets(
+        spark,
+        ("T1", "E1", "P1", date(2026, 1, 5), 8.0, date(2026, 1, 5)),
+        ("T1", "E1", "P1", date(2026, 1, 5), 8.0, date(2026, 1, 6)),
+    )
+    assert join_problems(costed_timesheets(ts, one_employee(spark))) == (0, 0, 2)
+
+
+def _checks(spark, monthly=None, ts=None):
+    """Quality checks on a small clean data set; `monthly` replaces the built mart."""
+    emp, prj = one_employee(spark), projects(spark, ("P1", 10000.0))
+    inv = invoices(spark, ("I1", "P1", 1000.0, date(2026, 1, 5)))
+    ts = ts or timesheets(spark, ("T1", "E1", "P1", date(2026, 1, 5), 8.0))
+    costed = costed_timesheets(ts, emp)
+    built = build_project_profitability(inv, costed, prj)
+    monthly = monthly(built) if monthly else built
+    results = quality_checks(
+        monthly, build_project_summary(monthly), inv, costed, ts, run_id="r", batch_date=BATCH
+    )
+    return {r.check_name: r.status for r in results}
+
+
+def test_revenue_mismatch_fails_both_reconciliations(spark):
+    status = _checks(spark, lambda m: m.withColumn("net_revenue_eur", m["net_revenue_eur"] + 1))
+    assert status["revenue_reconciliation"] == "FAIL"
+    assert status["summary_reconciliation"] == "FAIL"
+
+
+def test_positive_credit_notes_fail_metric_signs(spark):
+    status = _checks(spark, lambda m: m.withColumn("credit_notes_eur", m["invoiced_revenue_eur"]))
+    assert status["metric_signs"] == "FAIL"
+
+
+def test_duplicate_ts_id_across_batches_is_warned(spark):
+    ts = timesheets(
+        spark,
+        ("T1", "E1", "P1", date(2026, 1, 5), 8.0, date(2026, 1, 5)),
+        ("T1", "E1", "P1", date(2026, 1, 5), 8.0, date(2026, 1, 6)),
+    )
+    status = _checks(spark, ts=ts)
+    assert status["duplicate_ts_id"] == "WARN"
+    assert "FAIL" not in status.values()
+
+
 # ---------- department capacity (used by gold_department_finance) ----------
 
 
@@ -251,6 +312,36 @@ def test_capacity_counts_active_weekdays_and_cuts_the_open_end(spark):
     [row] = department_capacity(emp, date(2026, 1, 9)).collect()
     assert row["headcount"] == 2
     assert row["available_hours"] == (7 + 2) * 8.0  # E1: 7 weekdays, E2: Thu 1 and Fri 2
+
+
+def test_capacity_stops_the_day_before_termination(spark):
+    # The inactive snapshot arrived on 9 Jan, but the employee left on 6 Jan.
+    emp = spark.createDataFrame(
+        [
+            Row(
+                emp_id="E1",
+                department="Data",
+                hourly_rate_eur=50.0,
+                valid_from=date(2026, 1, 1),
+                valid_to=date(2026, 1, 8),
+                is_active=True,
+                termination_date=None,
+            ),
+            Row(
+                emp_id="E1",
+                department="Data",
+                hourly_rate_eur=50.0,
+                valid_from=date(2026, 1, 9),
+                valid_to=OPEN,
+                is_active=False,
+                termination_date=date(2026, 1, 6),
+            ),
+        ],
+        "emp_id string, department string, hourly_rate_eur double, valid_from date, "
+        "valid_to date, is_active boolean, termination_date date",
+    )
+    [row] = department_capacity(emp, date(2026, 1, 31)).collect()
+    assert row["available_hours"] == 3 * 8.0  # Thu 1, Fri 2, Mon 5
 
 
 # ---------- the whole job against Delta ----------
@@ -276,8 +367,14 @@ def test_job_rerun_gives_the_same_marts(spark, tmp_path: Path):
     _silver(spark, root, timesheets(spark, ("T1", "E1", "P1", date(2026, 1, 5), 8.0)))
 
     gold.run(spark, BATCH, root, "run-1")
+    first = {
+        t: sorted(_read(spark, root, "gold", t).collect())
+        for t in ("gold_project_profitability", "gold_project_profitability_summary")
+    }
     counts = gold.run(spark, BATCH, root, "run-2")
 
+    for table, rows in first.items():
+        assert sorted(_read(spark, root, "gold", table).collect()) == rows
     audit = _read(spark, root, "dq", "dq_audit_results").where("layer = 'gold'")
     assert counts == {"rows": 1, "projects": 1}
     assert _read(spark, root, "gold", "gold_project_profitability").count() == 1
@@ -296,3 +393,4 @@ def test_missing_rate_stops_the_job_before_gold_is_written(spark, tmp_path: Path
     failed = _read(spark, root, "dq", "dq_audit_results").where("status = 'FAIL'")
     assert {r["check_name"] for r in failed.collect()} >= {"pit_join_no_version"}
     assert not (tmp_path / "gold" / "gold_project_profitability").exists()
+    assert not (tmp_path / "gold" / "gold_project_profitability_summary").exists()

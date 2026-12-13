@@ -8,18 +8,22 @@ Monthly mart, grain `(project_id, year_month)`:
   Silver timesheet has a project, so all of them are billable), `labor_cost_eur` = sum of
   `hours × hourly_rate_eur`, with the rate of the `silver_employees_scd2` version valid on
   `work_date` (`work_date BETWEEN valid_from AND valid_to`, see `spark_jobs/gold/labor.py`).
-- `gross_margin_eur` = net revenue − labour cost; `gross_margin_pct` = margin / net revenue × 100
-  (NULL when net revenue is 0); `budget_utilization_pct` = labour cost / `budget_eur` × 100 (NULL
+- `gross_margin_eur` = net revenue − labour cost; `gross_margin_pct` = margin / net revenue × 100,
+  only when net revenue is positive (at least 1 cent): with zero or negative net revenue (a month of
+  only credit notes) the ratio has no meaning (a loss would show as a profit), so it is NULL and
+  the EUR margin tells the story; `budget_utilization_pct` = labour cost / `budget_eur` × 100 (NULL
   when the budget is missing or <= 0), plus running totals per project for budget burn.
 - A project-month with only revenue or only labour still gets a row (the other side is 0).
 
 Summary mart, grain `project_id`: the same metrics over all months.
 
 Both marts are rebuilt from all of Silver and overwritten after the DQ gate passes, so re-running
-any date gives the same tables. Checks (ERROR unless noted): expected schema, unique grain, non-NULL
-metrics, revenue and hours reconcile with Silver per project, every timesheet matches exactly one
-SCD2 version, credit notes <= 0 and invoiced revenue / hours / labour cost >= 0, summary totals
-equal the monthly totals; `budget_overrun` (projects past 100% of budget) is WARN.
+any date gives the same tables (two writes: if the summary write fails, re-run the date). Checks
+(ERROR unless noted): expected schema, unique grain, non-NULL metrics, revenue and hours of both
+marts reconcile with Silver per project, every timesheet matches exactly one SCD2 version, credit
+notes <= 0 and invoiced revenue / hours / labour cost >= 0; WARN: `budget_overrun` (projects past
+100% of budget) and `duplicate_ts_id` (a `ts_id` in more than one Silver batch is counted once per
+copy, as in Silver).
 """
 
 from __future__ import annotations
@@ -97,9 +101,10 @@ SUMS = [
 ]
 
 
-def _pct(numerator, denominator):
-    """numerator / denominator × 100, NULL when the denominator is NULL or 0."""
-    return F.when(denominator != 0, numerator / denominator * 100)
+def _margin_pct():
+    """gross margin / net revenue × 100, NULL unless net revenue is at least 1 cent (module doc)."""
+    net = F.col("net_revenue_eur")
+    return F.when(net >= EUR_TOLERANCE, F.col("gross_margin_eur") / net * 100)
 
 
 def _budget_pct(cost, budget):
@@ -161,7 +166,7 @@ def build_project_profitability(
         .join(project_info, "project_id", "left")
         .withColumn("net_revenue_eur", F.col("invoiced_revenue_eur") + F.col("credit_notes_eur"))
         .withColumn("gross_margin_eur", F.col("net_revenue_eur") - F.col("labor_cost_eur"))
-        .withColumn("gross_margin_pct", _pct(F.col("gross_margin_eur"), F.col("net_revenue_eur")))
+        .withColumn("gross_margin_pct", _margin_pct())
         .withColumn(
             "budget_utilization_pct", _budget_pct(F.col("labor_cost_eur"), F.col("budget_eur"))
         )
@@ -186,7 +191,7 @@ def build_project_summary(monthly: DataFrame) -> DataFrame:
             *[F.sum(c).alias(c) for c in SUMS],
         )
         .withColumn("gross_margin_eur", F.col("net_revenue_eur") - F.col("labor_cost_eur"))
-        .withColumn("gross_margin_pct", _pct(F.col("gross_margin_eur"), F.col("net_revenue_eur")))
+        .withColumn("gross_margin_pct", _margin_pct())
         .withColumn(
             "budget_utilization_pct", _budget_pct(F.col("labor_cost_eur"), F.col("budget_eur"))
         )
@@ -229,12 +234,16 @@ def quality_checks(
         _per_project(timesheets, "hours", "e"),
         _per_project(monthly, "billable_hours", "a"),
     )
-    totals_bad = 0
-    for column in ("net_revenue_eur", "labor_cost_eur", "billable_hours"):
+    summary_bad = 0
+    for silver, value, column in (
+        (invoices, "amount_eur", "net_revenue_eur"),
+        (timesheets, "hours", "billable_hours"),
+    ):
         bad, _ = _mismatched_projects(
-            _per_project(monthly, column, "e"), _per_project(summary, column, "a")
+            _per_project(silver, value, "e"), _per_project(summary, column, "a")
         )
-        totals_bad += bad
+        summary_bad += bad
+    duplicate_ts = timesheets.groupBy("ts_id").count().where(F.col("count") > 1).count()
     bad_signs = monthly.where(
         (F.col("credit_notes_eur") > 0)
         | (F.col("invoiced_revenue_eur") < 0)
@@ -261,10 +270,11 @@ def quality_checks(
         error("pit_join_no_version", unmatched, ts_total, gold),
         error("pit_join_overlapping_versions", multiple, ts_total, gold),
         error("metric_signs", bad_signs, monthly_rows, gold),
+        check_rate(duplicate_ts, ts_total, check_name="duplicate_ts_id", **gold),
         row_count_record(summary, **gold_summary),
         check_expected_schema(summary, SUMMARY_SCHEMA, **gold_summary),
         check_unique_key(summary, ["project_id"], **gold_summary),
-        error("summary_reconciliation", totals_bad, summary_rows * 3, gold_summary),
+        error("summary_reconciliation", summary_bad, summary_rows * 2, gold_summary),
         check_rate(overrun, summary_rows, check_name="budget_overrun", **gold_summary),
     ]
 

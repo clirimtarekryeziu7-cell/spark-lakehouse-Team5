@@ -9,8 +9,9 @@ Metrics:
   `available_hours` (active employee-weekdays × 8) and `billable_utilization_pct` = billable /
   available × 100 (NULL when nothing is available). See `spark_jobs/gold/labor.py`. They are NULL
   for a month with expenses but no HR data.
-Rebuilt from all of Silver and overwritten on every run, so re-running any date gives the same
-table.
+Rebuilt from all of Silver and overwritten on every run. Capacity is counted up to the earlier of
+`batch_date` and the last `work_date`, so re-running the same date gives the same table (and a
+mistyped future `work_date` cannot add capacity for months that have not happened).
 """
 
 from __future__ import annotations
@@ -90,8 +91,10 @@ def run(
     timesheets = read_silver_table(spark, root, TIMESHEETS_SILVER)
     employees = read_silver_table(spark, root, EMPLOYEES_SILVER)
 
-    # Capacity runs up to the last day with timesheets (the open SCD2 end is 9999-12-31).
-    last_day = timesheets.agg(F.max("work_date")).first()[0] or date.fromisoformat(batch_date)
+    # Capacity runs up to the last day with timesheets, never past batch_date (the open SCD2 end
+    # is 9999-12-31).
+    as_of = date.fromisoformat(batch_date)
+    last_day = min(timesheets.agg(F.max("work_date")).first()[0] or as_of, as_of)
     costed = costed_timesheets(timesheets, employees).cache()
     hr_metrics = department_hr_metrics(costed, department_capacity(employees, last_day)).cache()
     out = build_department_finance(expenses, hr_metrics).cache()
@@ -106,7 +109,7 @@ def run(
         *[check_not_null(out, column, **info) for column in [*GRAIN, "total_expense_eur"]],
         _result("unique_grain", unique_key_violations(out, *GRAIN), rows, **info),
         _result("expense_reconciliation", abs(reconciled), expenses.count(), **info),
-        *_hr_checks(costed, hr_metrics, timesheets, info),
+        *_hr_checks(costed, hr_metrics, timesheets, out, info),
     ]
     write_audit_results(spark, results, join_path(root, "dq", "dq_audit_results"))
     enforce_dq_gate(results)  # before the write: a failed gate leaves the mart as it was
@@ -118,8 +121,14 @@ def run(
     return {"rows": rows}
 
 
-def _hr_checks(costed: DataFrame, hr_metrics: DataFrame, timesheets: DataFrame, info: dict):
-    """Every timesheet has exactly one SCD2 version, and its hours all reach a department."""
+def _hr_checks(
+    costed: DataFrame, hr_metrics: DataFrame, timesheets: DataFrame, out: DataFrame, info: dict
+):
+    """Every timesheet has exactly one SCD2 version, and its hours all reach a department.
+
+    WARN: department-months with HR data but no expense row (the mart's grain comes from
+    expenses, so their headcount/hours are not in it), and utilization over 100%.
+    """
     unmatched, multiple, ts_total = join_problems(costed)
     silver_hours = timesheets.agg(F.sum("hours")).first()[0] or 0.0
     gold_hours = hr_metrics.agg(F.sum("billable_hours")).first()[0] or 0.0
@@ -130,6 +139,18 @@ def _hr_checks(costed: DataFrame, hr_metrics: DataFrame, timesheets: DataFrame, 
             multiple, ts_total, check_name="pit_join_overlapping_versions", severity="ERROR", **info
         ),
         _result("hours_reconciliation", hours_off, 1, **info),
+        check_rate(
+            hr_metrics.join(out, ["department", "year_month"], "left_anti").count(),
+            hr_metrics.count(),
+            check_name="hr_months_without_expenses",
+            **info,
+        ),
+        check_rate(
+            out.where(F.col("billable_utilization_pct") > 100).count(),
+            out.count(),
+            check_name="utilization_above_100",
+            **info,
+        ),
     ]
 
 

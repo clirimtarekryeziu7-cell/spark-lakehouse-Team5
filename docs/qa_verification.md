@@ -14,11 +14,11 @@
 | Bronze | Ingest all 10 datasets, metadata cols, idempotent | Hnin | Done — verified on 14-day slice |
 | HR | `silver_employees_scd2`, `silver_timesheets` (+ quarantine) | Hnin | Done — verified on 14-day slice; 200-day run in §7 (pending) |
 | eNPS | `silver_survey_responses`, `silver_survey_answers` (+ quarantine) | Hnin | Not started |
-| Finance | `silver_fx_rates_daily`, `silver_invoices`, `silver_expenses` (+ quarantine), `gold_department_finance` | Cli | Silver done — 14-day slice matches SANITY_CHECKS; Gold expense metrics done, headcount/utilization wait for HR |
+| Finance | `silver_fx_rates_daily`, `silver_invoices`, `silver_expenses` (+ quarantine), `gold_department_finance` | Cli | Silver done — 14-day slice matches SANITY_CHECKS; Gold expense metrics verified; headcount/utilization built and unit-tested, real-data run pending |
 | CRM | `silver_clients`, `silver_projects`, `silver_crm_events` + skew evidence | Li | Done — verified on 14-day slice and 200 days |
 | Gold | `gold_hr_enps_analytics`, `gold_employee_churn_features` (+ `gold_hr_attrition`, `gold_survey_comments`) | Hnin | Not started |
-| Gold | `gold_project_profitability` | _TBD_ | |
-| Gold | `gold_department_finance` | Cli | Expense metrics done; headcount & billable utilization need HR Silver |
+| Gold | `gold_project_profitability` (+ `_summary`) | Cli | Built and unit-tested; real-data run pending |
+| Gold | `gold_department_finance` | Cli | Expense metrics verified; headcount & billable utilization built and unit-tested, real-data run pending |
 | Gold | `gold_client_engagement` | _TBD_ | |
 | DQ | DQ gate tasks (`dq_bronze_gate`, `dq_silver_gate`, `dq_gold_gate`) wiring | _TBD_ | |
 | Orchestration | DAG wiring, backfill idempotency | _TBD_ | |
@@ -249,7 +249,7 @@ then `build_department_finance`.
 | Quarantine `fx_rates` / `expenses` / `invoices` | 0 / 639 / 43 | 0 / 639 / 43 ✅ |
 | Row counts after re-running `2026-01-05` | unchanged | unchanged ✅ |
 | `gold_department_finance` rows | 42 | 42 ✅ |
-| Finance rows in `dq_audit_results` (9 FX, 9 expenses, 11 invoices checks a day; 8 Gold) | 414 | 414 ✅ |
+| Finance rows in `dq_audit_results` (9 FX, 9 expenses, 11 invoices checks a day; 8 Gold, before the HR checks were added) | 414 | 414 ✅ |
 | Audit status | no FAIL | no FAIL. WARN: `orphan_project_id` on 13 days (1 day had no orphan), and `quarantine_ratio` for `silver_expenses` on 10 of 14 days now that duplicates count in it (a1cca58; counted from the landing files, the run above predates that change) ✅ |
 
 Not yet run: the Airflow DAG end to end (the CRM `transform_projects` task still has to be wired

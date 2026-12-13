@@ -17,6 +17,8 @@ from pyspark.sql.window import Window
 
 # Hours one full-time employee can bill on one working day (Mon–Fri).
 STANDARD_DAY_HOURS = 8.0
+# One Silver timesheet row.
+ROW_KEY = ("ts_id", "emp_id", "work_date", "_batch_date")
 
 
 def costed_timesheets(timesheets: DataFrame, employees: DataFrame) -> DataFrame:
@@ -26,7 +28,13 @@ def costed_timesheets(timesheets: DataFrame, employees: DataFrame) -> DataFrame:
     row (1 is correct; 0 = no rate found; > 1 = overlapping versions). Rows with 0 matches have
     NULL `hourly_rate_eur` / `department`; rows with > 1 appear once per matching version. The
     Gold jobs check both counts and fail before writing if either is non-zero.
+
+    Matches are counted per Silver row (`ts_id`, `emp_id`, `work_date`, `_batch_date`), so the
+    same `ts_id` arriving again in a later batch is not mistaken for overlapping versions (that
+    case has its own `duplicate_ts_id` WARN).
     """
+    if "_batch_date" not in timesheets.columns:
+        timesheets = timesheets.withColumn("_batch_date", F.lit(None).cast("date"))
     versions = employees.select(
         F.col("emp_id").alias("_v_emp_id"),
         F.col("valid_from").alias("_v_from"),
@@ -34,13 +42,13 @@ def costed_timesheets(timesheets: DataFrame, employees: DataFrame) -> DataFrame:
         "hourly_rate_eur",
         "department",
     )
-    joined = timesheets.select("ts_id", "emp_id", "project_id", "work_date", "hours").join(
+    joined = timesheets.select(*ROW_KEY, "project_id", "hours").join(
         versions,
         (F.col("emp_id") == F.col("_v_emp_id"))
         & F.col("work_date").between(F.col("_v_from"), F.col("_v_to")),
         "left",
     )
-    per_row = F.count("_v_emp_id").over(Window.partitionBy("ts_id", "emp_id", "work_date"))
+    per_row = F.count("_v_emp_id").over(Window.partitionBy(*ROW_KEY))
     return (
         joined.withColumn("_version_matches", per_row)
         .withColumn("year_month", F.date_format("work_date", "yyyy-MM"))
@@ -50,9 +58,7 @@ def costed_timesheets(timesheets: DataFrame, employees: DataFrame) -> DataFrame:
 
 def join_problems(costed: DataFrame) -> tuple[int, int, int]:
     """(timesheets without a valid version, timesheets with overlapping versions, timesheets)."""
-    per_ts = costed.groupBy("ts_id", "emp_id", "work_date").agg(
-        F.max("_version_matches").alias("m")
-    )
+    per_ts = costed.groupBy(*ROW_KEY).agg(F.max("_version_matches").alias("m"))
     row = per_ts.agg(
         F.sum(F.when(F.col("m") == 0, 1).otherwise(0)).alias("unmatched"),
         F.sum(F.when(F.col("m") > 1, 1).otherwise(0)).alias("multiple"),
@@ -65,14 +71,25 @@ def department_capacity(employees: DataFrame, last_day) -> DataFrame:
     """Headcount and available hours per `(department, year_month)`, up to `last_day`.
 
     Each active SCD2 version is expanded to one row per day from `valid_from` to
-    `LEAST(valid_to, last_day)` (the open end `9999-12-31` is cut at the last day of data).
+    `LEAST(valid_to, last_day, termination_date − 1)`: the open end `9999-12-31` is cut at
+    `last_day`, and nobody is available from their termination date on (the same rule as Silver's
+    `post_termination_entry`), even if the inactive snapshot arrived later.
     - `headcount`: distinct active employees in the department on any day of the month (someone
       who moved department that month counts in both).
-    - `available_hours`: active employee-weekdays × `STANDARD_DAY_HOURS`.
+    - `available_hours`: active employee-weekdays × `STANDARD_DAY_HOURS`. Weekend timesheet hours
+      still count as billable, so utilization can go above 100% (`utilization_above_100` WARN).
     """
-    end = F.least(F.col("valid_to"), F.lit(last_day).cast("date"))
+    if "termination_date" not in employees.columns:
+        employees = employees.withColumn("termination_date", F.lit(None).cast("date"))
+    terminations = employees.groupBy("emp_id").agg(F.min("termination_date").alias("_term"))
+    end = F.least(
+        F.col("valid_to"),
+        F.lit(last_day).cast("date"),
+        F.coalesce(F.date_sub("_term", 1), F.col("valid_to")),
+    )
     days = (
-        employees.where(F.col("is_active"))
+        employees.join(terminations, "emp_id", "left")
+        .where(F.col("is_active"))
         .where(F.col("valid_from") <= end)
         .select("emp_id", "department", F.explode(F.sequence("valid_from", end)).alias("day"))
     )

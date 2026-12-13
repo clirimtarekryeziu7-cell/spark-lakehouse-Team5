@@ -529,5 +529,7 @@ def test_gold_job_rerun_gives_the_same_mart(spark, tmp_path: Path):
     assert mart.count() == 2
     data = mart.where("department = 'Data'").first()
     assert (data["headcount"], data["billable_hours"]) == (1, 8.0)
+    # Capacity is cut at batch_date (Fri 2 Jan), not at the last work_date (7 Jan): Thu 1 + Fri 2.
+    assert data["available_hours"] == 16.0
     assert audit.where("status = 'FAIL'").count() == 0
     assert {r["run_id"] for r in audit.collect()} == {"run-2"}
