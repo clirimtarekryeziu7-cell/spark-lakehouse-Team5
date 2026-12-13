@@ -11,16 +11,17 @@ from pyspark.sql import Row
 from dq.framework import DQGateFailedError
 from spark_jobs.common.spark_session import join_path
 from spark_jobs.gold import build_project_profitability as gold
-from spark_jobs.gold.build_department_finance import department_hr_metrics, missing_headcount
 from spark_jobs.gold.build_project_profitability import (
     build_project_profitability,
     build_project_summary,
     quality_checks,
 )
 from spark_jobs.gold.labor import (
+    active_days,
     costed_timesheets,
     data_through,
     department_capacity,
+    hours_without_capacity,
     join_problems,
 )
 
@@ -315,7 +316,7 @@ def test_capacity_counts_active_weekdays_and_cuts_the_open_end(spark):
         ("E2", "Data", 50.0, date(2026, 1, 5), OPEN, False),  # left on 5 Jan
     )
     # 1–9 Jan 2026: Thu 1, Fri 2, Mon 5 .. Fri 9 = 7 weekdays.
-    [row] = department_capacity(emp, date(2026, 1, 9)).collect()
+    [row] = department_capacity(active_days(emp, date(2026, 1, 9))).collect()
     assert row["headcount"] == 2
     assert row["available_hours"] == (7 + 2) * 8.0  # E1: 7 weekdays, E2: Thu 1 and Fri 2
 
@@ -346,7 +347,7 @@ def test_capacity_stops_the_day_before_termination(spark):
         "emp_id string, department string, hourly_rate_eur double, valid_from date, "
         "valid_to date, is_active boolean, termination_date date",
     )
-    [row] = department_capacity(emp, date(2026, 1, 31)).collect()
+    [row] = department_capacity(active_days(emp, date(2026, 1, 31))).collect()
     assert row["available_hours"] == 3 * 8.0  # Thu 1, Fri 2, Mon 5
 
 
@@ -359,18 +360,45 @@ def test_data_through_is_the_latest_batch_not_a_mistyped_work_date(spark):
     assert data_through(ts) == date(2026, 1, 6)
 
 
-def test_capacity_cut_too_early_is_caught(spark):
+def _gaps(spark, emp, ts, cut):
+    """hours_without_capacity with capacity cut at `cut` and HR data up to the latest batch."""
+    return hours_without_capacity(
+        costed_timesheets(ts, emp), active_days(emp, cut), data_through(ts)
+    )
+
+
+def test_capacity_cut_inside_the_month_is_caught(spark):
+    # Hnin's case: re-running 5 Jan with data to 14 Jan used to stop capacity on 5 Jan.
+    emp = one_employee(spark)
+    ts = timesheets(
+        spark,
+        ("T1", "E1", "P1", date(2026, 1, 5), 8.0),
+        ("T2", "E1", "P1", date(2026, 1, 14), 8.0),
+    )
+    assert _gaps(spark, emp, ts, date(2026, 1, 14)) == 0
+    assert _gaps(spark, emp, ts, date(2026, 1, 5)) == 1
+
+
+def test_capacity_cut_before_a_later_month_is_caught(spark):
     emp = one_employee(spark)
     ts = timesheets(spark, ("T1", "E1", "P1", date(2026, 2, 3), 8.0))
-    costed = costed_timesheets(ts, emp)
-    through = data_through(ts)  # 3 Feb
+    assert _gaps(spark, emp, ts, date(2026, 2, 3)) == 0
+    assert _gaps(spark, emp, ts, date(2026, 1, 14)) == 1
 
-    right = department_hr_metrics(costed, department_capacity(emp, through))
-    assert missing_headcount(right, through) == 0
 
-    # The old bug: capacity cut at an older batch_date leaves February with hours but no people.
-    too_early = department_hr_metrics(costed, department_capacity(emp, date(2026, 1, 14)))
-    assert missing_headcount(too_early, through) == 1
+def test_capacity_check_leaves_other_causes_to_their_own_checks(spark):
+    emp = one_employee(spark)
+    ts = timesheets(
+        spark,
+        ("T1", "E1", "P1", date(2026, 1, 5), 8.0),
+        ("T2", "E9", "P1", date(2026, 1, 5), 8.0),  # no SCD2 version: pit_join_no_version
+        ("T3", "E1", "P1", date(2062, 1, 6), 8.0, date(2026, 1, 6)),  # typo: left to Silver
+    )
+    assert _gaps(spark, emp, ts, data_through(ts)) == 0
+
+
+def test_no_hr_data_means_no_capacity(spark):
+    assert active_days(one_employee(spark), None).count() == 0
 
 
 # ---------- the whole job against Delta ----------

@@ -7,13 +7,14 @@ from pathlib import Path
 
 import pytest
 from pyspark.sql import Row
+from pyspark.sql import functions as F
 
 from dq.checks import check_zero_null_eur
 from dq.framework import DQGateFailedError
 from spark_jobs.common.spark_session import join_path
 from spark_jobs.gold import build_department_finance as gold
 from spark_jobs.gold.build_department_finance import build_department_finance, department_hr_metrics
-from spark_jobs.gold.labor import costed_timesheets, department_capacity
+from spark_jobs.gold.labor import active_days, costed_timesheets, department_capacity
 from spark_jobs.silver import transform_expenses, transform_invoices, transform_invoices_expenses
 from spark_jobs.silver.transform_expenses import build_expenses
 from spark_jobs.silver.transform_invoices import build_invoices
@@ -359,7 +360,7 @@ def test_headcount_and_utilization_follow_the_department_on_work_date(spark):
     hr = {
         r["department"]: r
         for r in department_hr_metrics(
-            costed, department_capacity(employees, date(2026, 1, 9))
+            costed, department_capacity(active_days(employees, date(2026, 1, 9)))
         ).collect()
     }
     # Data: Thu 1, Fri 2, Mon 5 = 3 weekdays; Sales: Tue 6 .. Fri 9 = 4 weekdays.
@@ -571,3 +572,27 @@ def test_rerunning_an_old_date_after_later_data_gives_the_same_mart(spark, tmp_p
         8 / 24 * 100
     )
     assert latest[("Sales", "Travel", "2026-02")]["headcount"] == 1
+
+
+def test_hours_without_capacity_stop_the_job_and_keep_the_mart(spark, tmp_path: Path):
+    root = str(tmp_path)
+    _department_inputs(spark, root)
+    gold.run(spark, "2026-02-03", root, "good")
+    before = _mart_rows(spark, root)
+
+    # E1's Sales version is marked inactive without a termination date, so the 7 Jan and 3 Feb
+    # timesheets have hours but no matching capacity.
+    broken = _read(spark, root, "silver", "silver_employees_scd2").withColumn(
+        "is_active", F.col("department") != "Sales"
+    )
+    broken.write.format("delta").mode("overwrite").save(
+        join_path(root, "silver", "silver_employees_scd2")
+    )
+    with pytest.raises(DQGateFailedError):
+        gold.run(spark, "2026-02-03", root, "broken")
+
+    failed = _read(spark, root, "dq", "dq_audit_results").where(
+        "run_id = 'broken' AND status = 'FAIL'"
+    )
+    assert [r["check_name"] for r in failed.collect()] == ["hours_without_capacity"]
+    assert _mart_rows(spark, root) == before

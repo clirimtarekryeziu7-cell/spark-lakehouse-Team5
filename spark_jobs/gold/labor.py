@@ -79,34 +79,43 @@ def data_through(timesheets: DataFrame):
     return timesheets.agg(F.max("_batch_date")).first()[0]
 
 
-def department_capacity(employees: DataFrame, last_day) -> DataFrame:
-    """Headcount and available hours per `(department, year_month)`, up to `last_day`.
+def active_days(employees: DataFrame, last_day) -> DataFrame:
+    """One row per `(emp_id, department, day)` on which the employee is active, up to `last_day`.
 
-    Each active SCD2 version is expanded to one row per day from `valid_from` to
+    Each active SCD2 version is expanded from `valid_from` to
     `LEAST(valid_to, last_day, termination_date − 1)`: the open end `9999-12-31` is cut at
     `last_day`, and nobody is available from their termination date on (the same rule as Silver's
-    `post_termination_entry`), even if the inactive snapshot arrived later.
-    - `headcount`: distinct active employees in the department on any day of the month. Someone
-      who moved department that month counts in both, so department headcounts can add up to
-      slightly more than the company total (1,203 vs 1,200 employees in January 2026). The HR
-      view uses headcount on one day (the first survey day) instead.
-    - `available_hours`: active employee-weekdays × `STANDARD_DAY_HOURS`. Weekend timesheet hours
-      still count as billable, so utilization can go above 100% (`utilization_above_100` WARN).
+    `post_termination_entry`), even if the inactive snapshot arrived later. Empty when `last_day`
+    is None (no HR data yet).
     """
     if "termination_date" not in employees.columns:
         employees = employees.withColumn("termination_date", F.lit(None).cast("date"))
     terminations = employees.groupBy("emp_id").agg(F.min("termination_date").alias("_term"))
+    # Spark's LEAST skips NULLs, so a missing last_day must empty the result explicitly.
+    cut = F.lit(last_day).cast("date")
     end = F.least(
         F.col("valid_to"),
-        F.lit(last_day).cast("date"),
+        cut,
         F.coalesce(F.date_sub("_term", 1), F.col("valid_to")),
     )
-    days = (
+    return (
         employees.join(terminations, "emp_id", "left")
-        .where(F.col("is_active"))
+        .where(F.col("is_active") & cut.isNotNull())
         .where(F.col("valid_from") <= end)
         .select("emp_id", "department", F.explode(F.sequence("valid_from", end)).alias("day"))
     )
+
+
+def department_capacity(days: DataFrame) -> DataFrame:
+    """Headcount and available hours per `(department, year_month)` from `active_days(...)`.
+
+    - `headcount`: distinct active employees in the department on any day of the month. Someone
+      who moved department that month counts in both, so department headcounts can add up to
+      slightly more than the company total (1,203 vs 1,200 employees on the 1–14 Jan 2026
+      slice). The HR view uses headcount on one day (the first survey day) instead.
+    - `available_hours`: active employee-weekdays × `STANDARD_DAY_HOURS`. Weekend timesheet hours
+      still count as billable, so utilization can go above 100% (`utilization_above_100` WARN).
+    """
     weekday = ~F.dayofweek("day").isin(1, 7)  # Spark: 1 = Sunday, 7 = Saturday
     return (
         days.withColumn("year_month", F.date_format("day", "yyyy-MM"))
@@ -118,3 +127,22 @@ def department_capacity(employees: DataFrame, last_day) -> DataFrame:
             ),
         )
     )
+
+
+def hours_without_capacity(costed: DataFrame, days: DataFrame, last_day) -> int:
+    """Timesheets up to `last_day` whose employee is not counted as available that day.
+
+    A timesheet's hours are billable in the department of the SCD2 version valid on `work_date`,
+    so the same `(emp_id, department, day)` must be in `active_days`. Otherwise utilization has
+    hours without the matching capacity: capacity cut too early (in a later month or inside a
+    month) or a timesheet on an inactive version. Timesheets without any version
+    (`pit_join_no_version`) and later than `last_day` (a mistyped future `work_date`, left to
+    Silver) are not counted here, so each failure has one cause.
+    """
+    if last_day is None:
+        return 0
+    worked = costed.where(
+        F.col("department").isNotNull() & (F.col("work_date") <= F.lit(last_day).cast("date"))
+    )
+    available = days.select("emp_id", "department", F.col("day").alias("work_date"))
+    return worked.join(available, ["emp_id", "department", "work_date"], "left_anti").count()

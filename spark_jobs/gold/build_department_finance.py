@@ -28,9 +28,11 @@ from dq.framework import DQCheckResult, check_not_null, enforce_dq_gate, write_a
 from spark_jobs.common.io import validate_batch_date, write_full_load
 from spark_jobs.common.spark_session import get_lakehouse_root, get_spark_session, join_path
 from spark_jobs.gold.labor import (
+    active_days,
     costed_timesheets,
     data_through,
     department_capacity,
+    hours_without_capacity,
     join_problems,
 )
 from spark_jobs.silver.finance_common import read_silver_table, unique_key_violations
@@ -97,10 +99,11 @@ def run(
     employees = read_silver_table(spark, root, EMPLOYEES_SILVER)
 
     # Capacity runs up to the last day of HR data, whatever date is being re-run (the open SCD2
-    # end is 9999-12-31). Before any timesheet exists, there is nothing to count against.
-    last_day = data_through(timesheets) or date.fromisoformat(batch_date)
+    # end is 9999-12-31). With no timesheets yet there is no capacity either: HR columns are NULL.
+    last_day = data_through(timesheets)
     costed = costed_timesheets(timesheets, employees).cache()
-    hr_metrics = department_hr_metrics(costed, department_capacity(employees, last_day)).cache()
+    days = active_days(employees, last_day).cache()
+    hr_metrics = department_hr_metrics(costed, department_capacity(days)).cache()
     out = build_department_finance(expenses, hr_metrics).cache()
     rows = out.count()
     info = {"run_id": run_id, "batch_date": batch_date, "layer": "gold", "table_name": GOLD_TABLE}
@@ -113,31 +116,16 @@ def run(
         *[check_not_null(out, column, **info) for column in [*GRAIN, "total_expense_eur"]],
         _result("unique_grain", unique_key_violations(out, *GRAIN), rows, **info),
         _result("expense_reconciliation", abs(reconciled), expenses.count(), **info),
-        *_hr_checks(costed, hr_metrics, timesheets, out, last_day, info),
+        *_hr_checks(costed, hr_metrics, timesheets, out, days, last_day, info),
     ]
     write_audit_results(spark, results, join_path(root, "dq", "dq_audit_results"))
     enforce_dq_gate(results)  # before the write: a failed gate leaves the mart as it was
     write_full_load(out, join_path(root, "gold", GOLD_TABLE))
-    for df in (costed, hr_metrics, out):
+    for df in (costed, days, hr_metrics, out):
         df.unpersist()
 
     print(f"{GOLD_TABLE} {batch_date}: {rows} rows")
     return {"rows": rows}
-
-
-def missing_headcount(hr_metrics: DataFrame, last_day) -> int:
-    """Department-months up to `last_day` with billable hours but headcount 0.
-
-    Everyone with a valid timesheet is active in that department on that day, so this can only
-    happen if capacity was cut too early. Later months (a mistyped future `work_date`) are left
-    to Silver.
-    """
-    last_month = F.date_format(F.lit(last_day).cast("date"), "yyyy-MM")
-    return hr_metrics.where(
-        (F.col("year_month") <= last_month)
-        & (F.col("billable_hours") > 0)
-        & (F.col("headcount") == 0)
-    ).count()
 
 
 def _hr_checks(
@@ -145,11 +133,12 @@ def _hr_checks(
     hr_metrics: DataFrame,
     timesheets: DataFrame,
     out: DataFrame,
+    days: DataFrame,
     last_day,
     info: dict,
 ):
-    """Every timesheet has exactly one SCD2 version, its hours all reach a department, and no
-    department-month with billable hours lacks capacity (all ERROR).
+    """Every timesheet has exactly one SCD2 version, its hours all reach a department, and every
+    timesheet day is a day the employee counts as available there (all ERROR).
 
     WARN: department-months with HR data but no expense row (the mart's grain comes from
     expenses, so their headcount/hours are not in it), and utilization over 100%.
@@ -165,9 +154,9 @@ def _hr_checks(
         ),
         _result("hours_reconciliation", hours_off, 1, **info),
         check_rate(
-            missing_headcount(hr_metrics, last_day),
-            hr_metrics.count(),
-            check_name="headcount_missing",
+            hours_without_capacity(costed, days, last_day),
+            ts_total,
+            check_name="hours_without_capacity",
             severity="ERROR",
             **info,
         ),
