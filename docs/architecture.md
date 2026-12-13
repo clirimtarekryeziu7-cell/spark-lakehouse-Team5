@@ -266,6 +266,7 @@ batch (§4.3 wording); tables with duplicates also report them separately as `du
 | Silver | `silver_crm_events` | quarantine routing | – | `malformed_record`, `missing_event_id`, `missing_client_id`, `invalid_timestamp`, `invalid_event_type`, `invalid_payload`, `unknown_client_id`, `duplicate_event_id` | Row goes to `silver_quarantine/crm_events` with `dq_reasons` |
 | Silver | `silver_projects` | quarantine routing | – | `malformed_record`, `missing_project_id`, `missing_client_id`, `unknown_client_id`, `invalid_budget` (missing or ≤ 0), `invalid_status`, `duplicate_project_id` | Row goes to `silver_quarantine/projects` with `dq_reasons` |
 | Silver | `silver_employees_scd2` | `expected_schema` | `ERROR` | Column names and types equal `SILVER_EMPLOYEES_SCD2_SCHEMA` | Fail task; table not overwritten |
+| Silver | `silver_employees_scd2` | `row_reconciliation` | `ERROR` | All Bronze `employees` rows (every date, since the history is rebuilt from all of them) = valid snapshots + quarantined rows | Fail task; table not overwritten |
 | Silver | `silver_employees_scd2` | `not_null_emp_id` | `ERROR` | `emp_id IS NOT NULL` | Fail task; table not overwritten |
 | Silver | `silver_employees_scd2` | `unique_emp_id_valid_from` | `ERROR` | `(emp_id, valid_from)` unique, no NULL key parts | Fail task; table not overwritten |
 | Silver | `silver_employees_scd2` | `scd2_no_overlaps` | `ERROR` | Per `emp_id`: `valid_from <= valid_to` and next `valid_from > valid_to` | Fail task; table not overwritten |

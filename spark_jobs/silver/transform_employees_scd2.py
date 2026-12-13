@@ -359,8 +359,23 @@ def run(
             .count()
         )
 
+        # The history uses every Bronze date, so reconcile all of Bronze, not just this batch.
+        # Bronze is counted on its own, and valid / quarantined separately: a row with NULL
+        # `dq_reasons` would be in neither.
+        bronze_total = bronze_df.count()
+        valid_total = evaluated.filter(F.size("dq_reasons") == 0).count()
+        quarantined_total = quarantine.count()
+
         common = dict(run_id=resolved_run_id, batch_date=batch_date, layer="silver")
         results = [
+            check_rate(
+                abs(bronze_total - valid_total - quarantined_total),
+                bronze_total,
+                check_name="row_reconciliation",
+                severity="ERROR",
+                table_name=TABLE_NAME,
+                **common,
+            ),
             check_expected_schema(
                 scd2, SILVER_EMPLOYEES_SCD2_SCHEMA, table_name=TABLE_NAME, **common
             ),

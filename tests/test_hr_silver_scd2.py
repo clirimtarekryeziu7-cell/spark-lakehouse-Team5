@@ -214,6 +214,20 @@ def test_failed_gate_keeps_published_history(spark, four_days: Path, monkeypatch
     assert history(spark, four_days).count() == before  # new E1 version not published
 
 
+def test_lost_snapshot_row_fails_reconciliation(spark, four_days: Path, monkeypatch) -> None:
+    import spark_jobs.silver.transform_employees_scd2 as job
+    from dq.framework import DQGateFailedError
+
+    before = history(spark, four_days).count()
+    real_validate = job.validate_snapshots
+    monkeypatch.setattr(
+        job, "validate_snapshots", lambda df: real_validate(df).filter("emp_id <> 'E1'")
+    )
+    with pytest.raises(DQGateFailedError, match="row_reconciliation"):
+        run(spark, D4, lakehouse_root=str(four_days), run_id="lost-rows")
+    assert history(spark, four_days).count() == before  # E1's history is still published
+
+
 def test_point_in_time_join_uses_rate_valid_on_work_date(spark, four_days: Path) -> None:
     ts = spark.createDataFrame(
         [("E2", date.fromisoformat(D2)), ("E2", date.fromisoformat(D4))],
@@ -252,6 +266,7 @@ def test_output_schema_and_audit_rows(spark, four_days: Path) -> None:
     )
     checks = {r.check_name: r for r in audit.collect()}
     assert set(checks) == {
+        "row_reconciliation",
         "expected_schema",
         "not_null_emp_id",
         "unique_emp_id_valid_from",
@@ -262,6 +277,8 @@ def test_output_schema_and_audit_rows(spark, four_days: Path) -> None:
         "untracked_attribute_changed",
     }
     assert {r.table_name for r in checks.values()} == {"silver_employees_scd2"}
+    reconciled = checks["row_reconciliation"]
+    assert (reconciled.failed_count, reconciled.total_count) == (0, 15)  # all Bronze: D1 + D2
     ratio = checks["quarantine_ratio"]
     assert (ratio.failed_count, ratio.total_count) == (2, 8)  # bad dept + duplicate copy
     assert ratio.status == "WARN"  # 25% > 8%

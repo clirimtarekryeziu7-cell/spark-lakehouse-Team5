@@ -232,3 +232,18 @@ def test_missing_silver_projects_fails_clearly(spark, lakehouse: Path) -> None:
     shutil.rmtree(lakehouse / "silver" / "silver_projects")
     with pytest.raises(FileNotFoundError, match="transform_projects"):
         _run(spark, lakehouse, D1)
+
+
+def test_nan_hours_only_reported_as_missing(spark) -> None:
+    batch = spark.createDataFrame(
+        [_ts("T1", "E1", "P1", D1, float("nan"))], TIMESHEETS_RAW_SCHEMA
+    ).withColumn("_source_file", F.lit("f"))
+    employees = spark.sql(
+        f"SELECT 'E1' AS emp_id, DATE '{D1}' AS valid_from, DATE '9999-12-31' AS valid_to, "
+        "CAST(NULL AS DATE) AS termination_date"
+    )
+    projects = spark.sql("SELECT 'P1' AS project_id")
+    rows = transform_timesheets.validate_timesheets(
+        transform_timesheets.dedup_timesheets(batch), employees, projects
+    ).collect()
+    assert [r.dq_reasons for r in rows] == [["missing_hours"]]
