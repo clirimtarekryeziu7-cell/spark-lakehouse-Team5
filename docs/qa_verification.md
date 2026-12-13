@@ -19,7 +19,7 @@
 | Gold | `gold_hr_enps_analytics`, `gold_employee_churn_features` (+ `gold_hr_attrition`, `gold_survey_comments`) | Hnin | Not started |
 | Gold | `gold_project_profitability` | Cli | |
 | Gold | `gold_department_finance` | Cli | Expense metrics done; headcount & billable utilization need HR Silver |
-| Gold | `gold_client_engagement` | Li | |
+| Gold | `gold_client_engagement` | Li | Done — verified on 14-day slice and 200 days (§6) |
 | DQ | DQ gate tasks (`dq_bronze_gate`, `dq_silver_gate`, `dq_gold_gate`) wiring | _TBD_ | |
 | Orchestration | DAG wiring, backfill idempotency | _TBD_ | |
 | Reporting | View 2 (HR, Attrition & eNPS) | Hnin | Not started |
@@ -393,10 +393,35 @@ Method, before/after metrics, limits and Spark UI screenshots: [`architecture.md
 - The new `silver_crm_events` schema differs from an earlier local prototype; an existing table with the old schema has
   to be removed or moved aside before the first run.
 - `silver_projects` is now available; consumers that read `bronze/projects` can switch to it.
-- Not covered here: `gold_client_engagement`, CRM reporting view and DAG wiring.
+- Not covered here: `gold_client_engagement` (§6) and DAG wiring. The CRM dashboard view is
+  `reporting/views/crm.py`, tested by `tests/test_reporting_crm.py`.
 
 ## 6. Gold, Orchestration & Reporting
-_Owners to fill._
+_Other owners to fill._
+
+### `gold_client_engagement` (Li, 2026-12-13)
+
+Run with `spark-submit` in local mode on copies of the Silver events. Expected values are SQL totals taken directly from
+`silver_crm_events`; the job was run twice on each set.
+
+| Check | 14 days | 200 days |
+| :--- | ---: | ---: |
+| `SUM(event_count)` = Silver rows | 42,507 ✅ | 601,497 ✅ |
+| Gold rows = distinct grains in Silver | 13,225 ✅ | 188,326 ✅ |
+| `VIP_CORP_001` events | 19,151 ✅ | 270,855 ✅ |
+| Critical support tickets | 1,694 ✅ | 23,918 ✅ |
+| Open pipeline ARR delta, latest state per opportunity (EUR) | 115,900,181.32 ✅ | 1,190,042,358.81 ✅ |
+| HTTP 429 `api_call` events | 622 ✅ | 8,411 ✅ |
+| Grains whose p95 latency differs from Silver | 0 ✅ | 0 ✅ |
+| Weighted API latency (ms) | 422.38 ✅ | 420.74 ✅ |
+| Second run: identical rows | ✅ | ✅ |
+
+Adding up every open-stage event instead would give 150,735,658.85 EUR (14 days) and 2,211,549,152.14 EUR (200
+days), because an opportunity is counted once per event. Over the 200 days, 60,453 renewal events belong to 32,556
+`(client_id, opportunity_id)` pairs, and no pair leaves `closed_won` again.
+
+Tests: `tests/test_gold_client_engagement.py`, 4 passed: metrics per grain, re-run and audit rows, and a failed gate
+(empty source, NULL `client_id`) that leaves the published table unchanged.
 
 ## 7. Full 200-day backfill & holdout readiness
 _To fill after the full backfill._ HR targets from SANITY_CHECKS (200 days): **1,399** SCD2 versions, **113**
