@@ -23,7 +23,7 @@
 | DQ | DQ gate tasks (`dq_bronze_gate`, `dq_silver_gate`, `dq_gold_gate`) wiring | _TBD_ | |
 | Orchestration | DAG wiring, backfill idempotency | _TBD_ | |
 | Reporting | View 2 (HR, Attrition & eNPS) | Hnin | Not started |
-| Reporting | View 4 (Pipeline & Data Quality) | Hnin | Not started |
+| Reporting | View 4 (Pipeline & Data Quality) | Hnin | Done — checked on the 14-day audit table |
 | Reporting | View 1 (Finance & Project Profitability) | Cli | |
 | Reporting | View 3 (CRM Client Engagement) | Li | |
 | Docs | `architecture.md` §1 diagram & §7, README | _TBD_ | |
@@ -346,6 +346,18 @@ Method, before/after metrics, limits and Spark UI screenshots: [`architecture.md
 
 ## 6. Gold, Orchestration & Reporting
 _Owners to fill._
+
+### Dashboard view 4: Pipeline & Data Quality Health (Hnin)
+`reporting/views/dq_health.py`, checked 2026-12-13 on the 14-day local `dq_audit_results` (Finance Silver not run locally).
+The QA reviewer recomputed the numbers with DuckDB.
+
+| Check | Result |
+| :--- | :--- |
+| Quarantine rate, daily sources | 12.0% = 9,702 / 80,862 rows checked by Silver (75% of the 108,158 ingested rows; the page shows this share) |
+| `timesheets` / `employee_surveys` | 26.6% (9,657 / 36,368) / 5.7% (45 / 787) |
+| Checks passed, warnings, failures | 96.5% of 847, 30, 0 without the rows that older local runs left under old table names (with them: 93.7% of 945, 60, 0) |
+| Tests | `tests/test_reporting_dq_health.py`, 6 passed: rows add up to the ingested rows, findings, run history, days that never ran stay blank, filters |
+| Look | Checked in a browser, light and dark. A real FAIL has not occurred yet; only the tests cover it |
 
 ## 7. Full 200-day backfill & holdout readiness
 _To fill after the full backfill._ HR targets from SANITY_CHECKS (200 days): **1,399** SCD2 versions, **113**
