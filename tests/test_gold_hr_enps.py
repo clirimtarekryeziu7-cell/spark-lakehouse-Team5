@@ -109,6 +109,7 @@ def answer(emp, wave, day, qid, score, text):
         survey_id=f"SRV-{day.replace('-', '')}-{wave}-{emp}",
         emp_id=emp,
         survey_wave=wave,
+        survey_date=d(day),
         question_id=qid,
         dimension="dim",
         numeric_score=score,
@@ -312,6 +313,40 @@ def test_late_arriving_timesheet_is_not_a_feature(spark, lakehouse: Path) -> Non
     assert (e1.days_worked, e1.total_hours) == (2, 12.0)
 
 
+def test_late_arriving_survey_uses_its_survey_date(spark, lakehouse: Path, monkeypatch) -> None:
+    # E2 answers on Jan 9, still in Data, but the survey is delivered on Jan 12, when E2 is in
+    # Sales. Last survey date = Jan 9, so the cut-off is Jan 10.
+    late = {"_batch_date": d("2026-01-12")}
+    responses = [r for r in RESPONSES if r["emp_id"] != "E2"]
+    responses.append(response("E2", 1, "2026-01-09", 3) | late)
+    answers = [a for a in ANSWERS if a["emp_id"] != "E2"]
+    answers.append(answer("E2", 1, "2026-01-09", "Q02", 1, "exhausted") | late)
+    _write(spark, lakehouse, "silver_survey_responses", responses, SILVER_SURVEY_RESPONSES_SCHEMA)
+    _write(spark, lakehouse, "silver_survey_answers", answers, SILVER_SURVEY_ANSWERS_SCHEMA)
+
+    # Reporting: response and answer both count in the cell E2 was in when answering.
+    build_hr_enps_analytics.run(spark, "2026-03-02", lakehouse_root=str(lakehouse))
+    rows = {
+        (r.department, r.work_mode, r.survey_wave): r
+        for r in _gold(spark, lakehouse, "gold_hr_enps_analytics").collect()
+    }
+    cell = rows[("Data", "Remote", 1)]
+    assert (cell.respondent_count, cell.n_q02, cell.avg_q02) == (2, 2, 3.0)
+    assert ("Sales", "Remote", 1) not in rows
+
+    monkeypatch.setattr(build_survey_comments, "MIN_COMMENT_GROUP", 1)
+    build_survey_comments.run(spark, "2026-03-02", lakehouse_root=str(lakehouse))
+    comment = _gold(spark, lakehouse, "gold_survey_comments").filter("comment_text = 'exhausted'")
+    assert [r.department for r in comment.collect()] == ["Data"]
+
+    # Features: not known before the cut-off, so neither the eNPS nor the answer is used.
+    build_employee_churn_features.run(spark, "2026-03-02", lakehouse_root=str(lakehouse))
+    features = _gold(spark, lakehouse, "gold_employee_churn_features")
+    e2 = features.filter("emp_id = 'E2'").first()
+    assert (e2.cutoff_date, e2.responded_wave) == (d("2026-01-10"), False)
+    assert (e2.enps_score, e2.q02_score) == (None, None)
+
+
 def test_churn_features_ignore_data_after_cutoff(spark, lakehouse: Path) -> None:
     cols = [
         c
@@ -457,8 +492,9 @@ def test_comment_groups_are_suppressed_per_enps_category(spark, lakehouse: Path)
     scd2 += [version(e, "Data", "Onsite", 50, "2026-01-01", None) for e in onsite]
     day = "2026-01-09"
     responses = [response(e, 1, day, 3) for e in remote[:5] + onsite[:4]]
-    responses.append(response(remote[5], 1, day, 10))
+    responses.append(response(remote[5], 1, day, 10, comment="overall R5"))
     answers = [answer(e, 1, day, "Q02", 2, f"text {e}") for e in remote + onsite]
+    answers += [answer(e, 1, day, "Q01", s, f"why {e}") for e, s in (("R0", 3), ("R5", 10))]
     _write(spark, lakehouse, "silver_employees_scd2", scd2, SILVER_EMPLOYEES_SCD2_SCHEMA)
     _write(spark, lakehouse, "silver_survey_responses", responses, SILVER_SURVEY_RESPONSES_SCHEMA)
     _write(spark, lakehouse, "silver_survey_answers", answers, SILVER_SURVEY_ANSWERS_SCHEMA)
@@ -467,10 +503,17 @@ def test_comment_groups_are_suppressed_per_enps_category(spark, lakehouse: Path)
         r.comment_text.split()[1]: (r.department, r.work_mode, r.enps_category)
         for r in _gold(spark, lakehouse, "gold_survey_comments").collect()
     }
+    scores = {
+        r.comment_text: r.numeric_score
+        for r in _gold(spark, lakehouse, "gold_survey_comments").collect()
+    }
     assert got["R0"] == ("Data", "Remote", "Detractor")  # 5 people share every filter
     assert got["O0"] == ("Data", None, "Detractor")  # 4 in the cell, 9 in the department
     # The only promoter and the only one without a valid eNPS: 2 people, so no department either.
     assert got["R5"] == got["O4"] == (None, None, None)
+    # The eNPS score would give the hidden category away; the other scores stay.
+    assert (scores["why R0"], scores["why R5"], scores["overall R5"]) == (3, None, None)
+    assert scores["text R5"] == 2
 
 
 def test_answers_without_a_valid_response_still_count(spark, lakehouse: Path) -> None:

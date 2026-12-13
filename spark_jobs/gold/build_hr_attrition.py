@@ -4,8 +4,8 @@ Grain: `(department, work_mode, compa_ratio_bucket, survey_wave)`. For each surv
 - population = employees active on the wave's first day, with their attributes and
   `compa_ratio` (rate ÷ median rate of active peers in the same department × seniority) as of
   that day; buckets `below_0.90`, `0.90-1.10`, `above_1.10`;
-- terminations = those whose departure date is in `[wave_start, wave_start + 90 days)`, split
-  voluntary / involuntary; rates = terminations ÷ headcount (0–1);
+- terminations = those who depart before `wave_start + 90 days` (incl. departures backdated to
+  before the wave), split voluntary / involuntary; rates = terminations ÷ headcount (0–1);
 - `attrition_window_complete` is false while the data (latest `silver_timesheets` batch, not the
   run's `batch_date`) hasn't reached the window's last day.
 

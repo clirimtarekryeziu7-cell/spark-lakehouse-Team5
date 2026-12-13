@@ -19,8 +19,12 @@ Privacy (comments are free text from identifiable employees):
      and `work_mode` become NULL;
   2. fewer than 5 share department and eNPS category -> `enps_category` becomes NULL too;
   3. fewer than 5 in the department are left without a category -> `department` becomes NULL too.
-  Not covered: what the text itself gives away, `numeric_score` combined with other filters, and
-  a wave where step 3 applies to fewer than 5 people in the whole company.
+  Where `enps_category` is NULL, the score of Q01 and OVERALL rows is NULL as well: it *is* the
+  eNPS score, so it would give the hidden category away.
+  Not covered: what the text itself gives away; the other scores, which can be matched with
+  small cells of `gold_hr_enps_analytics`; the rows left over after a step, which can belong to
+  fewer than 5 people (the 5 include people whose rows still show more attributes); and older
+  Delta versions of this table.
 
 Full recompute from Silver, overwrite. Before the first survey wave the job is a no-op.
 """
@@ -53,6 +57,7 @@ logger = logging.getLogger(__name__)
 
 TABLE_NAME = "gold_survey_comments"
 OVERALL = "OVERALL"
+ENPS_QUESTIONS = ("Q01", OVERALL)  # rows whose `numeric_score` is the eNPS score itself
 
 GOLD_SURVEY_COMMENTS_SCHEMA = StructType(
     [
@@ -81,7 +86,7 @@ def collect_comments(responses: DataFrame, answers: DataFrame) -> DataFrame:
             "survey_id",
             "emp_id",
             "survey_wave",
-            F.col("_batch_date").alias("survey_date"),
+            "survey_date",
             "question_id",
             "dimension",
             "numeric_score",
@@ -120,6 +125,13 @@ def build(responses: DataFrame, answers: DataFrame, scd2: DataFrame, salt: str) 
         .withColumn(
             "enps_category",
             F.when(F.col("_category") >= MIN_COMMENT_GROUP, F.col("enps_category")),
+        )
+        .withColumn(
+            "numeric_score",
+            F.when(
+                F.col("enps_category").isNotNull() | ~F.col("question_id").isin(*ENPS_QUESTIONS),
+                F.col("numeric_score"),
+            ),
         )
         # Counted after step 2: everyone in the department whose category is NULL by now.
         .withColumn("_rest", _people(*by_category))
@@ -179,9 +191,10 @@ def run(
         ]
         write_audit_results(spark, results, join_path(lakehouse, "dq", "dq_audit_results"))
         enforce_dq_gate(results)
-        gold.write.format("delta").mode("overwrite").option("overwriteSchema", "true").save(
-            join_path(lakehouse, "gold", TABLE_NAME)
-        )
+        # Random ids, so sorting by them keeps one person's comments from sitting side by side.
+        gold.orderBy("comment_id").write.format("delta").mode("overwrite").option(
+            "overwriteSchema", "true"
+        ).save(join_path(lakehouse, "gold", TABLE_NAME))
         counts = {"rows": rows}
         logger.info("%s batch_date=%s: %s", TABLE_NAME, batch_date, counts)
         return counts

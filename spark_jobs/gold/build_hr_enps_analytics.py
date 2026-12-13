@@ -10,7 +10,7 @@ Metrics (definitions in `spark_jobs/gold/hr_common.py` and `docs/architecture.md
   placed in the cell of the employee version valid on their `survey_date`.
 - `avg_q02` … `avg_q10`: mean `numeric_score` per driver question over valid
   `silver_survey_answers` (incl. answers whose response was quarantined only for its eNPS value),
-  cell taken on the answer's submission date (`_batch_date`); `n_q02` … `n_q10` = answers behind
+  cell taken on the answer's `survey_date`; `n_q02` … `n_q10` = answers behind
   each average (roll cells up as Σ(avg × n) ÷ Σ n).
 - `headcount` = active employees on the wave's first day (cell as of that day);
   `voluntary_terminations` / `involuntary_terminations` = those of them who depart before
@@ -113,9 +113,9 @@ def driver_metrics(answers: DataFrame, scd2: DataFrame) -> DataFrame:
         "survey_wave",
         "question_id",
         "numeric_score",
-        F.col("_batch_date").alias("_answer_date"),
+        "survey_date",
     )
-    placed = employees_as_of(scd2, drivers, "_answer_date")
+    placed = employees_as_of(scd2, drivers, "survey_date")
     pivoted = (
         placed.groupBy(*CELL)
         .pivot("question_id", list(DRIVER_QUESTIONS))

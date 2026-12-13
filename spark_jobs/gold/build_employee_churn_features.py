@@ -12,7 +12,8 @@ Grain: `(emp_id, snapshot_wave)`. One snapshot per survey wave (`--cutoff-wave`,
   peers in the same department × seniority), `tenure_years`, `months_since_promotion`
   (since `hire_date` if never promoted); from valid `silver_timesheets` worked *and* delivered
   before the cut-off: `days_worked`, `total_hours`, `avg_daily_hours`, `weekend_days_worked`;
-  the wave's `enps_score` / `enps_category` and Q02–Q10 scores. `responded_wave` = has a valid
+  the wave's `enps_score` / `enps_category` and Q02–Q10 scores, also answered *and* delivered
+  before the cut-off. `responded_wave` = has a valid
   eNPS response; Q scores can be present without it (response quarantined only for its eNPS).
 - **Label** `churned_within_quarter` = 1 if the employee departs on or before cut-off + 89 days
   (the population was active on the as-of date, so this is the 90-day window), 0 if not,
@@ -117,10 +118,11 @@ def build(
         [],
     )
 
-    # Worked *and* delivered before the cut-off: a late-arriving row for an early date would
-    # not have been known at prediction time.
+    # Dated *and* delivered before the cut-off, for timesheets and surveys alike: a late-arriving
+    # row for an early date would not have been known at prediction time.
+    delivered = F.col("_batch_date") < cutoff
     ts = (
-        timesheets.filter((F.col("work_date") < cutoff) & (F.col("_batch_date") < cutoff))
+        timesheets.filter((F.col("work_date") < cutoff) & delivered)
         .groupBy("emp_id")
         .agg(
             F.countDistinct("work_date").alias("days_worked"),
@@ -132,12 +134,13 @@ def build(
     )
 
     wave_resp = responses.filter(
-        (F.col("survey_wave") == wave) & (F.col("survey_date") < cutoff)
+        (F.col("survey_wave") == wave) & (F.col("survey_date") < cutoff) & delivered
     ).select("emp_id", "enps_score", "enps_category")
     wave_answers = (
         answers.filter(
             (F.col("survey_wave") == wave)
-            & (F.col("_batch_date") < cutoff)
+            & (F.col("survey_date") < cutoff)
+            & delivered
             & F.col("question_id").isin(*DRIVER_QUESTIONS)
         )
         .groupBy("emp_id")
