@@ -116,7 +116,8 @@ with DAG(
         transform_crm_events_todo = EmptyOperator(task_id="transform_crm_events_todo")
         transform_surveys_todo = EmptyOperator(task_id="transform_surveys_todo")
 
-        transform_employees_scd2_todo >> transform_timesheets_todo
+        # Timesheets and surveys both look up the employee version valid on their date.
+        transform_employees_scd2_todo >> [transform_timesheets_todo, transform_surveys_todo]
         transform_fx_rates >> transform_invoices_expenses
         transform_clients >> transform_crm_events_todo
 
