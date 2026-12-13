@@ -2,8 +2,9 @@
 
 Grain: `(department, seniority_level, work_mode, survey_wave)`. Full recompute from Silver and
 overwrite (small table; re-running any `batch_date` gives the same result for the same data).
+Before the first survey wave the job is a no-op.
 
-Metrics (definitions in `spark_jobs/gold/hr_common.py` and `docs/architecture.md` §2.2):
+Metrics (definitions in `spark_jobs/gold/hr_common.py` and `docs/architecture.md` §2.3):
 - `respondent_count`, `promoter_count`, `passive_count`, `detractor_count` and `enps_score`
   = (% promoters − % detractors) × 100, from valid `silver_survey_responses`. Each respondent is
   placed in the cell of the employee version valid on their `survey_date`.
@@ -49,6 +50,7 @@ from spark_jobs.gold.hr_common import (
     departures,
     employees_as_of,
     enps_from_counts,
+    surveys_ready,
     wave_windows,
 )
 
@@ -222,6 +224,11 @@ def run(
     batch_date = validate_batch_date(batch_date)
     lakehouse = get_lakehouse_root(lakehouse_root)
     resolved_run_id = run_id or f"manual-{batch_date}-{uuid.uuid4().hex[:8]}"
+    if not surveys_ready(spark, lakehouse):
+        logger.info(
+            "%s batch_date=%s: no survey wave yet; nothing to build.", TABLE_NAME, batch_date
+        )
+        return {"rows": 0, "respondents": 0}
     load = lambda *p: spark.read.format("delta").load(join_path(lakehouse, *p))  # noqa: E731
 
     responses = load("silver", "silver_survey_responses")

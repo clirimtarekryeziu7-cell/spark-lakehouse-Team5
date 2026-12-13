@@ -13,11 +13,16 @@ Privacy (comments are free text from identifiable employees):
 - `comment_id` = SHA-256 of a **random per-run salt** + `survey_id` + `question_id`: unique and
   not reversible (an unsalted hash of a `SRV-<date>-<wave>-<nnnn>` id could be brute-forced in
   seconds). Ids change on every rebuild; nothing should store them;
-- small groups: if a `(department, seniority_level, work_mode, survey_wave)` cell has fewer than
-  `MIN_COMMENT_GROUP` (5) respondents, its comments get `seniority_level` and `work_mode` set to
-  NULL (`attributes_suppressed = true`), so a filter combination can't single out one person.
+- small groups: attributes are set to NULL (`attributes_suppressed = true`) until the remaining
+  ones cover the comments of at least `MIN_COMMENT_GROUP` (5) people of that wave:
+  1. fewer than 5 share department, seniority, work mode and eNPS category -> `seniority_level`
+     and `work_mode` become NULL;
+  2. fewer than 5 share department and eNPS category -> `enps_category` becomes NULL too;
+  3. fewer than 5 in the department are left without a category -> `department` becomes NULL too.
+  Not covered: what the text itself gives away, `numeric_score` combined with other filters, and
+  a wave where step 3 applies to fewer than 5 people in the whole company.
 
-Full recompute from Silver, overwrite.
+Full recompute from Silver, overwrite. Before the first survey wave the job is a no-op.
 """
 
 from __future__ import annotations
@@ -27,7 +32,7 @@ import logging
 import secrets
 import uuid
 
-from pyspark.sql import DataFrame, SparkSession
+from pyspark.sql import Column, DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
 from pyspark.sql.types import (
     BooleanType,
@@ -42,7 +47,7 @@ from dq.checks import check_expected_schema, check_rate, check_unique_key, row_c
 from dq.framework import check_not_null, enforce_dq_gate, write_audit_results
 from spark_jobs.common.io import validate_batch_date
 from spark_jobs.common.spark_session import get_lakehouse_root, get_spark_session, join_path
-from spark_jobs.gold.hr_common import MIN_COMMENT_GROUP, employees_as_of
+from spark_jobs.gold.hr_common import MIN_COMMENT_GROUP, employees_as_of, surveys_ready
 
 logger = logging.getLogger(__name__)
 
@@ -98,22 +103,27 @@ def collect_comments(responses: DataFrame, answers: DataFrame) -> DataFrame:
     return per_question.unionByName(overall)
 
 
+def _people(*keys: str) -> Column:
+    """Number of different commenters sharing these attribute values (NULL is its own group)."""
+    return F.size(F.collect_set("emp_id").over(Window.partitionBy(*keys)))
+
+
 def build(responses: DataFrame, answers: DataFrame, scd2: DataFrame, salt: str) -> DataFrame:
     placed = employees_as_of(scd2, collect_comments(responses, answers), "survey_date")
-    cell = ["department", "seniority_level", "work_mode", "survey_wave"]
-    group_size = (
-        employees_as_of(
-            scd2, responses.select("emp_id", "survey_wave", "survey_date"), "survey_date"
-        )
-        .groupBy(*cell)
-        .agg(F.countDistinct("emp_id").alias("_respondents"))
-    )
-    small = F.coalesce(F.col("_respondents"), F.lit(0)) < MIN_COMMENT_GROUP
+    by_category = ["department", "enps_category", "survey_wave"]
     out = (
-        placed.join(group_size, cell, "left")
-        .withColumn("attributes_suppressed", small)
-        .withColumn("seniority_level", F.when(~small, F.col("seniority_level")))
-        .withColumn("work_mode", F.when(~small, F.col("work_mode")))
+        placed.withColumn("_cell", _people(*by_category, "seniority_level", "work_mode"))
+        .withColumn("_category", _people(*by_category))
+        .withColumn("attributes_suppressed", F.col("_cell") < MIN_COMMENT_GROUP)
+        .withColumn("seniority_level", F.expr("IF(attributes_suppressed, NULL, seniority_level)"))
+        .withColumn("work_mode", F.expr("IF(attributes_suppressed, NULL, work_mode)"))
+        .withColumn(
+            "enps_category",
+            F.when(F.col("_category") >= MIN_COMMENT_GROUP, F.col("enps_category")),
+        )
+        # Counted after step 2: everyone in the department whose category is NULL by now.
+        .withColumn("_rest", _people(*by_category))
+        .withColumn("department", F.when(F.col("_rest") >= MIN_COMMENT_GROUP, F.col("department")))
         .withColumn(
             "comment_id",
             F.sha2(F.concat_ws("|", F.lit(salt), "survey_id", "question_id"), 256),
@@ -135,6 +145,11 @@ def run(
     batch_date = validate_batch_date(batch_date)
     lakehouse = get_lakehouse_root(lakehouse_root)
     resolved_run_id = run_id or f"manual-{batch_date}-{uuid.uuid4().hex[:8]}"
+    if not surveys_ready(spark, lakehouse):
+        logger.info(
+            "%s batch_date=%s: no survey wave yet; nothing to build.", TABLE_NAME, batch_date
+        )
+        return {"rows": 0}
     load = lambda *p: spark.read.format("delta").load(join_path(lakehouse, *p))  # noqa: E731
 
     responses = load("silver", "silver_survey_responses")

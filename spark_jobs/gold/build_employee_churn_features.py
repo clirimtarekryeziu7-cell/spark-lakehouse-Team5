@@ -20,7 +20,7 @@ Grain: `(emp_id, snapshot_wave)`. One snapshot per survey wave (`--cutoff-wave`,
   `silver_timesheets` batch, not the run's `batch_date`), so "unobserved" is never "stayed".
 
 Writes `gold/gold_employee_churn_features` partitioned by `snapshot_wave` (atomic replaceWhere
-on that wave). A wave that isn't in Silver yet is a no-op.
+on that wave). A wave that isn't in Silver yet (or no survey table at all) is a no-op.
 """
 
 from __future__ import annotations
@@ -54,6 +54,7 @@ from spark_jobs.gold.hr_common import (
     data_through,
     departures,
     employees_as_of,
+    surveys_ready,
     wave_windows,
     with_compa_ratio,
 )
@@ -208,6 +209,11 @@ def run(
     batch_date = validate_batch_date(batch_date)
     lakehouse = get_lakehouse_root(lakehouse_root)
     resolved_run_id = run_id or f"manual-{batch_date}-{uuid.uuid4().hex[:8]}"
+    if not surveys_ready(spark, lakehouse):
+        logger.info(
+            "%s batch_date=%s: no survey wave yet; nothing to build.", TABLE_NAME, batch_date
+        )
+        return {"rows": 0}
     load = lambda *p: spark.read.format("delta").load(join_path(lakehouse, *p))  # noqa: E731
     target = join_path(lakehouse, "gold", TABLE_NAME)
 

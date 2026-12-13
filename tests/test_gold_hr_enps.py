@@ -381,14 +381,14 @@ def test_survey_comments(spark, lakehouse: Path, monkeypatch) -> None:
             for r in _gold(spark, lakehouse, "gold_survey_comments").collect()
         }
 
-    # Every fixture cell has 1 respondent (< 5): seniority and work mode are suppressed.
+    # Every fixture group has 1 person (< 5): all four filter attributes are suppressed.
     counts = build_survey_comments.run(spark, "2026-03-02", lakehouse_root=str(lakehouse))
     assert counts == {"rows": 4}  # 2 answer comments + 2 overall comments
     rows = comments()
     exhausted = rows[("Q02", "exhausted")]
     assert (exhausted.department, exhausted.enps_category, exhausted.numeric_score) == (
-        "Sales",
-        "Detractor",
+        None,
+        None,
         1,
     )
     assert (exhausted.seniority_level, exhausted.work_mode, exhausted.attributes_suppressed) == (
@@ -409,11 +409,103 @@ def test_survey_comments(spark, lakehouse: Path, monkeypatch) -> None:
     monkeypatch.setattr(build_survey_comments, "MIN_COMMENT_GROUP", 1)
     build_survey_comments.run(spark, "2026-03-02", lakehouse_root=str(lakehouse))
     again = comments()[("Q02", "exhausted")]
-    assert (again.seniority_level, again.work_mode, again.attributes_suppressed) == (
+    assert (again.department, again.seniority_level, again.work_mode, again.enps_category) == (
+        "Sales",
         "Mid",
         "Remote",
-        False,
+        "Detractor",
     )
+    assert again.attributes_suppressed is False
     assert again.comment_id != first_id
     overall = comments()[("OVERALL", "great place")]
     assert (overall.department, overall.numeric_score, overall.survey_wave) == ("Data", 10, 1)
+
+
+GOLD_JOBS = (
+    build_hr_enps_analytics,
+    build_hr_attrition,
+    build_survey_comments,
+    build_employee_churn_features,
+)
+
+
+def test_before_first_wave_is_a_no_op(spark, tmp_path: Path) -> None:
+    # A daily run on Jan 1-8: employees and timesheets exist, surveys don't (Bronze or Silver).
+    root = tmp_path / "lakehouse"
+    _write(spark, root, "silver_employees_scd2", SCD2, SILVER_EMPLOYEES_SCD2_SCHEMA)
+    _write(spark, root, "silver_timesheets", TIMESHEETS, SILVER_TIMESHEETS_SCHEMA)
+    for job in GOLD_JOBS:
+        assert job.run(spark, "2026-01-05", lakehouse_root=str(root))["rows"] == 0
+    assert not (root / "gold").exists()
+    assert not (root / "dq").exists()
+
+    # Bronze has surveys but the Silver job never ran: that is an error, not a no-op.
+    spark.createDataFrame([("SRV-1",)], "survey_id string").write.format("delta").save(
+        join_path(str(root), "bronze", "employee_surveys")
+    )
+    for job in GOLD_JOBS:
+        with pytest.raises(FileNotFoundError, match="run transform_surveys"):
+            job.run(spark, "2026-01-09", lakehouse_root=str(root))
+
+
+def test_comment_groups_are_suppressed_per_enps_category(spark, lakehouse: Path) -> None:
+    # One cell (Data / Mid / Remote, wave 1) with 5 detractors and 1 promoter, plus a cell
+    # (Data / Mid / Onsite) with 5 people split 4 detractors + 1 without a valid response.
+    remote = [f"R{i}" for i in range(6)]
+    onsite = [f"O{i}" for i in range(5)]
+    scd2 = [version(e, "Data", "Remote", 50, "2026-01-01", None) for e in remote]
+    scd2 += [version(e, "Data", "Onsite", 50, "2026-01-01", None) for e in onsite]
+    day = "2026-01-09"
+    responses = [response(e, 1, day, 3) for e in remote[:5] + onsite[:4]]
+    responses.append(response(remote[5], 1, day, 10))
+    answers = [answer(e, 1, day, "Q02", 2, f"text {e}") for e in remote + onsite]
+    _write(spark, lakehouse, "silver_employees_scd2", scd2, SILVER_EMPLOYEES_SCD2_SCHEMA)
+    _write(spark, lakehouse, "silver_survey_responses", responses, SILVER_SURVEY_RESPONSES_SCHEMA)
+    _write(spark, lakehouse, "silver_survey_answers", answers, SILVER_SURVEY_ANSWERS_SCHEMA)
+    build_survey_comments.run(spark, day, lakehouse_root=str(lakehouse))
+    got = {
+        r.comment_text.split()[1]: (r.department, r.work_mode, r.enps_category)
+        for r in _gold(spark, lakehouse, "gold_survey_comments").collect()
+    }
+    assert got["R0"] == ("Data", "Remote", "Detractor")  # 5 people share every filter
+    assert got["O0"] == ("Data", None, "Detractor")  # 4 in the cell, 9 in the department
+    # The only promoter and the only one without a valid eNPS: 2 people, so no department either.
+    assert got["R5"] == got["O4"] == (None, None, None)
+
+
+def test_answers_without_a_valid_response_still_count(spark, lakehouse: Path) -> None:
+    # Silver quarantines a response with an out-of-range eNPS but keeps its valid answers, so
+    # an inner join of answers to responses would lose them. Here E3 has an answer only.
+    responses = [r for r in RESPONSES if r["emp_id"] != "E3"]
+    answers = [a for a in ANSWERS if a["emp_id"] != "E3"]
+    answers.append(answer("E3", 1, "2026-01-09", "Q02", 3, "fine"))
+    _write(spark, lakehouse, "silver_survey_responses", responses, SILVER_SURVEY_RESPONSES_SCHEMA)
+    _write(spark, lakehouse, "silver_survey_answers", answers, SILVER_SURVEY_ANSWERS_SCHEMA)
+
+    build_hr_enps_analytics.run(spark, "2026-03-02", lakehouse_root=str(lakehouse))
+    cell = (
+        _gold(spark, lakehouse, "gold_hr_enps_analytics")
+        .filter("department = 'Data' AND work_mode = 'Hybrid' AND survey_wave = 1")
+        .first()
+    )
+    assert (cell.respondent_count, cell.enps_score) == (0, None)
+    assert (cell.n_q02, cell.avg_q02) == (1, 3.0)
+
+    build_employee_churn_features.run(spark, "2026-03-02", lakehouse_root=str(lakehouse))
+    e3 = _gold(spark, lakehouse, "gold_employee_churn_features").filter("emp_id = 'E3'").first()
+    assert (e3.responded_wave, e3.enps_score, e3.q02_score) == (False, None, 3.0)
+
+    build_survey_comments.run(spark, "2026-03-02", lakehouse_root=str(lakehouse))
+    fine = _gold(spark, lakehouse, "gold_survey_comments").filter("comment_text = 'fine'")
+    assert [r.enps_category for r in fine.collect()] == [None]
+
+
+def test_rerun_is_idempotent(spark, lakehouse: Path) -> None:
+    def snapshot(job):
+        job.run(spark, "2026-03-02", lakehouse_root=str(lakehouse))
+        df = _gold(spark, lakehouse, job.TABLE_NAME)
+        # comment_id is random per run on purpose.
+        return sorted(df.drop("_gold_updated_at", "comment_id").collect(), key=str)
+
+    for job in GOLD_JOBS:
+        assert snapshot(job) == snapshot(job)

@@ -10,6 +10,7 @@ Grain: `(department, work_mode, compa_ratio_bucket, survey_wave)`. For each surv
   run's `batch_date`) hasn't reached the window's last day.
 
 Full recompute from `silver_employees_scd2` + `silver_survey_responses` (wave windows), overwrite.
+Before the first survey wave the job is a no-op.
 """
 
 from __future__ import annotations
@@ -42,6 +43,7 @@ from spark_jobs.gold.hr_common import (
     data_through,
     departures,
     employees_as_of,
+    surveys_ready,
     wave_windows,
     with_compa_ratio,
 )
@@ -131,6 +133,11 @@ def run(
     batch_date = validate_batch_date(batch_date)
     lakehouse = get_lakehouse_root(lakehouse_root)
     resolved_run_id = run_id or f"manual-{batch_date}-{uuid.uuid4().hex[:8]}"
+    if not surveys_ready(spark, lakehouse):
+        logger.info(
+            "%s batch_date=%s: no survey wave yet; nothing to build.", TABLE_NAME, batch_date
+        )
+        return {"rows": 0}
     load = lambda *p: spark.read.format("delta").load(join_path(lakehouse, *p))  # noqa: E731
 
     gold = build(

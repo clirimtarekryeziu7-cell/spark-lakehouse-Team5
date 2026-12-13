@@ -17,13 +17,16 @@ All point-in-time logic lives here so the marts agree on definitions:
 
 from __future__ import annotations
 
-from pyspark.sql import Column, DataFrame, Window
+from delta.tables import DeltaTable
+from pyspark.sql import Column, DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
+
+from spark_jobs.common.spark_session import join_path
 
 BATCH_DATE = "_batch_date"
 ATTRITION_WINDOW_DAYS = 90
-# Comments from a (department, seniority, work_mode, wave) cell with fewer respondents than this
-# get seniority and work mode suppressed, so a comment can't single out one person.
+# Fewest people a published combination of comment filters may cover; smaller groups lose
+# attributes (see `build_survey_comments`).
 MIN_COMMENT_GROUP = 5
 DRIVER_QUESTIONS = tuple(f"Q{i:02d}" for i in range(2, 11))  # Q02..Q10
 
@@ -32,6 +35,23 @@ COMPA_BUCKETS = (
     ("0.90-1.10", 0.90, 1.10),
     ("above_1.10", 1.10, None),
 )
+
+
+def surveys_ready(spark: SparkSession, lakehouse: str) -> bool:
+    """False before the first survey wave, when the HR / eNPS marts have nothing to build.
+
+    A daily run starts with no survey table at all (first wave = Jan 9), so a missing Silver
+    table is normal as long as Bronze has none either. If Bronze does have surveys, the Silver
+    job was skipped: fail instead of silently leaving the marts unbuilt.
+    """
+    if DeltaTable.isDeltaTable(spark, join_path(lakehouse, "silver", "silver_survey_responses")):
+        return True
+    if DeltaTable.isDeltaTable(spark, join_path(lakehouse, "bronze", "employee_surveys")):
+        raise FileNotFoundError(
+            "silver_survey_responses is missing but Bronze has surveys: run transform_surveys "
+            "before the HR / eNPS Gold marts."
+        )
+    return False
 
 
 def wave_windows(responses: DataFrame) -> DataFrame:
