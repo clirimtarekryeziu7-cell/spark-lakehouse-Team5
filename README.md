@@ -40,7 +40,9 @@ spark-lakehouse-starter/
 │   └── checks.py                 # TODO skeletons for full Bronze/Silver/Gold DQ suite
 ├── reporting/
 │   ├── db.py                     # DuckDB `delta_scan` helper
-│   └── app.py                    # Streamlit Home status page + 4 TODO view tabs
+│   ├── app.py                    # Streamlit page frame; loads one module per tab
+│   ├── ui.py                     # Shared display helpers
+│   └── views/                    # Home page + the 4 views, one file each
 ├── tests/
 │   ├── conftest.py               # PySpark local session fixture
 │   ├── test_clients_pipeline.py  # Working tests for reference `clients` Bronze/Silver & DQ audit
@@ -154,4 +156,4 @@ uv run --no-project --with ruff ruff format --check .
 2. **Silver Transformations & Quarantine:** Implement `employees` SCD Type 2, `timesheets` dedup/quarantine, `fx_rates` calendar spine + LOCF, `invoices` & `expenses` EU date parsing + FX normalization + orphan quarantine, `crm_events` skew-mitigated join (with Spark UI evidence in `docs/architecture.md`), and `employee_surveys` explode + bounds checks.
 3. **Gold Data Marts:** Implement all 5 Gold tables (`gold_project_profitability`, `gold_department_finance`, `gold_client_engagement`, `gold_hr_enps_analytics`, `gold_employee_churn_features`).
 4. **Data Quality Gates:** Implement full Hard/Soft checks in `dq/checks.py` and wire `dq_*_gate` tasks in Airflow.
-5. **Orchestration & Reporting:** Wire all tasks in `dags/medallion_daily_dag.py`, build the 4 views in `reporting/app.py`, add tests in `tests/`, and complete `docs/architecture.md` and `docs/runbook.md`.
+5. **Orchestration & Reporting:** Wire all tasks in `dags/medallion_daily_dag.py`, build the 4 views in `reporting/views/`, add tests in `tests/`, and complete `docs/architecture.md` and `docs/runbook.md`.

@@ -170,6 +170,9 @@ services:
     environment:
       LAKEHOUSE_ROOT: /opt/workspace/lakehouse
       PYTHONPATH: /opt/workspace
+      # File events from a Windows bind mount may not reach the container; poll so that edits in
+      # reporting/views/ show up on refresh.
+      STREAMLIT_SERVER_FILE_WATCHER_TYPE: poll
     volumes:
       - ./reporting:/opt/workspace/reporting
       - ./lakehouse:/opt/workspace/lakehouse:ro
