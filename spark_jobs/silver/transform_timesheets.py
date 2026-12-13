@@ -176,7 +176,8 @@ def validate_timesheets(
         ),
         F.when(hours.isNull() | F.isnan(hours), F.lit("missing_hours")),
         F.when(hours <= 0, F.lit("non_positive_hours")),
-        F.when(hours > 24, F.lit("hours_exceed_24")),
+        # NaN > 24 is true in Spark; a NaN is already `missing_hours`.
+        F.when((hours > 24) & ~F.isnan(hours), F.lit("hours_exceed_24")),
         F.when(
             F.col("emp_id").isNotNull()
             & F.col("work_date").isNotNull()

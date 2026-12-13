@@ -149,7 +149,7 @@ after `silver_employees_scd2`.
 | Zombies | 0 (no departures in the first 14 days; logic covered by tests, real check in the 200-day backfill) |
 | DQ audit | 9 checks × 14 days = 126 rows. ERROR checks (`row_reconciliation`, `expected_schema`, `not_null_ts_id`, `unique_ts_id`) all PASS. WARN: `quarantine_ratio` every day (measured as ~19% rule violations of deduplicated rows; under the team definition adopted after PR #6, all quarantined rows ÷ Bronze rows, the 14-day total is 9,657 ÷ 36,368 ≈ 27%, still > 8%), `duplicate_rate` 13 of 14 days (> 5%). Both reflect the known upstream issues, as intended. `cross_batch_duplicate_ts_id` 0 every day. |
 | Re-run `2026-01-05` on real data | Silver rows, quarantine rows (incl. reasons) and audit row count (126) identical before and after ✅ |
-| Tests | `tests/test_hr_silver_timesheets.py`, 6 passed (spark-master container): exact / near / invalid-vs-valid / both-invalid duplicates, every quarantine rule, zombies on and after the termination day, including when the termination-day snapshot was quarantined by SCD2, audit checks incl. row reconciliation, re-run idempotency, schema, missing SCD2 error |
+| Tests | `tests/test_hr_silver_timesheets.py`, 8 passed (spark-master container): exact / near / invalid-vs-valid / both-invalid duplicates, every quarantine rule, zombies on and after the termination day, including when the termination-day snapshot was quarantined by SCD2, audit checks incl. row reconciliation, re-run idempotency, schema, missing SCD2 / `silver_projects` error, NaN hours |
 | QA review | `lakehouse-qa-reviewer`: no blockers. Fixed: count raw rows from Bronze + ERROR `row_reconciliation`; zombie check uses the employee's earliest termination (not just the version on `work_date`); extra copies keep all their reasons; doc nits. Its claim that the cross-batch evidence was missing is covered by the 200-day dedup-scope table below. |
 
 The tie-breaker keeps the copy with valid hours and a project first, then the **lower** hours (architecture §4).
@@ -166,10 +166,10 @@ SANITY_CHECKS' "keeping first" gives 26,709: in 2 `ts_id`s the first copy is inv
 | Terminations | 0 in the first 14 days (raw day-14 snapshot also has 0 inactive) |
 | Input reconciliation | 16,800 Bronze rows (= SANITY_CHECKS) = 16,800 valid + 0 quarantined ✅ (re-checked after the QA fixes) |
 | Quarantine | 0 rows (the employee snapshots are clean; 200-day profile also found no invalid values and 0 duplicate `(emp_id, snapshot_date)`) |
-| DQ audit | 98 rows (7 checks × 14 days), all PASS |
-| Tests | `tests/test_hr_silver_scd2.py`, 10 passed: versions and closed intervals, A → B → A, departure, untracked change; invalid, duplicate and malformed rows quarantined (old version stays open); duplicate pick independent of row order; failed ERROR gate leaves the published table untouched; point-in-time join; out-of-order re-run identical (all columns); schema + audit; negative `distance_km` quarantined and `untracked_attribute_changed` WARN; DQ check unit tests |
+| DQ audit | 98 rows (7 checks × 14 days), all PASS. `row_reconciliation` (ERROR) and `untracked_attribute_changed` (WARN) were added later, in the PR #3 review, and are not in this count |
+| Tests | `tests/test_hr_silver_scd2.py`, 11 passed: versions and closed intervals, A → B → A, departure, untracked change; invalid, duplicate and malformed rows quarantined (old version stays open); duplicate pick independent of row order; failed ERROR gate leaves the published table untouched; a lost snapshot row fails `row_reconciliation`; point-in-time join; out-of-order re-run identical (all columns); schema + audit; negative `distance_km` quarantined and `untracked_attribute_changed` WARN; DQ check unit tests |
 | QA review | `lakehouse-qa-reviewer`: no blockers; 3 should-fix (quarantine rebuilt with history, deterministic same-day dedup into quarantine, missing tests) and the doc nits fixed |
-| PR #3 review | Fixed: negative `distance_km` quarantined; `untracked_attribute_changed` WARN added; one `table_name` per job in `dq_audit_results` (`silver_employees_scd2`, `silver_timesheets`); zombie test renamed to match the earliest-termination rule; SANITY_CHECKS v0.3.1 figures. `unknown_project_id` now checked against `silver_projects` (after PR #6). Open: 200-day run (§7) |
+| PR #3 review | Fixed: negative `distance_km` quarantined; `untracked_attribute_changed` WARN added; one `table_name` per job in `dq_audit_results` (`silver_employees_scd2`, `silver_timesheets`); zombie test renamed to match the earliest-termination rule; SANITY_CHECKS v0.3.1 figures. `unknown_project_id` now checked against `silver_projects` (after PR #6). Second review: `row_reconciliation` (ERROR) added to `silver_employees_scd2`; NaN `hours` no longer also labelled `hours_exceed_24`. Open: 200-day run (§7); own WARN counts for `unknown_emp_id` / `unknown_project_id` |
 
 Note: because the job rebuilds from **all** Bronze snapshots, the `2026-01-01` run already shows all 1,204
 versions when Bronze holds 14 days. In the daily DAG, Bronze only holds dates up to the run date, so this only
@@ -250,7 +250,7 @@ then `build_department_finance`.
 | Row counts after re-running `2026-01-05` | unchanged | unchanged ✅ |
 | `gold_department_finance` rows | 42 | 42 ✅ |
 | Finance rows in `dq_audit_results` (9 FX, 9 expenses, 11 invoices checks a day; 8 Gold) | 414 | 414 ✅ |
-| Audit status | no FAIL | all PASS except `orphan_project_id` WARN on 13 days (1 day had no orphan) ✅ |
+| Audit status | no FAIL | no FAIL. WARN: `orphan_project_id` on 13 days (1 day had no orphan), and `quarantine_ratio` for `silver_expenses` on 10 of 14 days now that duplicates count in it (a1cca58; counted from the landing files, the run above predates that change) ✅ |
 
 Not yet run: the Airflow DAG end to end (the CRM `transform_projects` task still has to be wired
 before `transform_invoices_expenses`), and the 200-day backfill on Delta.
