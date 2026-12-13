@@ -51,19 +51,44 @@ def audit() -> pd.DataFrame:
 def test_daily_rows_add_up_to_the_ingested_rows(audit: pd.DataFrame) -> None:
     rows = dq_health.daily_rows(audit)
     got = {
-        (str(r.batch_date.date()), r.source): (r.ingested, r.kept, r.quarantined, r.pending)
+        (str(r.batch_date.date()), r.source): (
+            r.ingested,
+            r.kept,
+            r.quarantined,
+            r.pending,
+            r.unaccounted,
+        )
         for r in rows.itertuples()
     }
     assert got == {
-        (D1, "timesheets"): (100, 80, 20, 0),
-        (D1, "invoices"): (50, 0, 0, 50),
-        (D2, "timesheets"): (40, 39, 1, 0),
+        (D1, "timesheets"): (100, 80, 20, 0, 0),
+        (D1, "invoices"): (50, 0, 0, 50, 0),
+        (D2, "timesheets"): (40, 39, 1, 0, 0),
     }
     # Unread invoices have no rate at all, not a rate of 0%.
     rates = dq_health.quarantine_by_source(rows)
     assert rates[["source", "read", "quarantined", "rate"]].to_numpy().tolist() == [
         ["timesheets", 140, 21, 0.15]
     ]
+
+
+def _silver_reads(audit: pd.DataFrame, total: int) -> pd.DataFrame:
+    """Same audit, but Silver read `total` timesheets on day 1 (Bronze ingested 100)."""
+    silver = (audit["table_name"] == "silver_timesheets") & (audit["batch_date"] == D1)
+    return audit.assign(total_count=audit["total_count"].mask(silver, total))
+
+
+@pytest.mark.parametrize("read, unaccounted", [(70, 30), (110, -10)])
+def test_rows_silver_lost_are_not_called_pending(audit, read: int, unaccounted: int) -> None:
+    row = dq_health.daily_rows(_silver_reads(audit, read)).query("source == 'timesheets'").iloc[0]
+    assert (row["read"], row["pending"], row["unaccounted"]) == (read, 0, unaccounted)
+
+
+def test_a_source_brings_all_its_tables() -> None:
+    surveys = {"employee_surveys", "silver_survey_responses", "silver_survey_answers"}
+    for name in surveys:
+        assert dq_health.with_partner_tables([name]) == surveys
+    assert dq_health.with_partner_tables(["silver_clients"]) == {"silver_clients"}
 
 
 def test_findings_grid_and_history(audit: pd.DataFrame) -> None:
@@ -100,6 +125,39 @@ def app(audit: pd.DataFrame, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(dq_health, "tables_ready", lambda *paths: True)
     monkeypatch.setattr(dq_health, "query_delta", lambda sql, **tables: audit.copy())
     return AppTest.from_file(APP, default_timeout=60).run()
+
+
+def _open_with(audit: pd.DataFrame, monkeypatch: pytest.MonkeyPatch) -> AppTest:
+    """A fresh page on another audit table (use after the `app` fixture has set the rest up)."""
+    dq_health._load_audit.clear()
+    monkeypatch.setattr(dq_health, "query_delta", lambda sql, **tables: audit.copy())
+    return AppTest.from_file(APP, default_timeout=60).run()
+
+
+@pytest.mark.parametrize("read", [70, 110])
+def test_lost_or_extra_rows_are_shown_as_an_error(app, audit, monkeypatch, read: int) -> None:
+    assert not app.tabs[4].error
+    app = _open_with(_silver_reads(audit, read), monkeypatch)
+    # A crash also ends up in `error`, so check the text and that the page reached its end.
+    assert ["did not read the same number" in e.value for e in app.tabs[4].error] == [True]
+    assert app.tabs[4].expander[-1].label == "Runs"
+
+
+def test_unexpected_status_and_layer_do_not_break_the_view(app, audit, monkeypatch) -> None:
+    odd = audit.tail(1).assign(layer="platinum", table_name="odd", status="ERROR")
+    app = _open_with(pd.concat([audit, odd]), monkeypatch)
+    assert _tiles(app)["Failures"] == "2"  # an unknown status is not a pass
+
+
+def test_long_periods_start_with_the_last_30_days(app, audit, monkeypatch) -> None:
+    assert not app.tabs[4].toggle  # two days: nothing to shorten
+    later = audit.tail(1).assign(batch_date=pd.Timestamp("2026-07-19"))
+    app = _open_with(pd.concat([audit, later]), monkeypatch)
+    captions = lambda: " ".join(c.value for c in app.tabs[4].caption)  # noqa: E731
+    assert "2026-06-20 to 2026-07-19" in captions()
+    app.toggle(key="dq_all_days").set_value(True).run()
+    assert "2026-01-01 to 2026-07-19" in captions()
+    assert not app.exception and not app.tabs[4].error
 
 
 def _tiles(app: AppTest) -> dict[str, str]:

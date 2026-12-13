@@ -6,7 +6,10 @@ Reads only `dq/dq_audit_results`. Start widget keys with `dq_`, because all tabs
 - Rows ingested = the Bronze `row_count` check. Rows quarantined = `failed_count` of the Silver
   `quarantine_ratio` check, whose `total_count` is every row the Silver job read (team definition,
   `docs/architecture.md` §6: duplicate copies count as quarantined).
-- A source can be picked by its Bronze or its Silver name; the view then shows both tables.
+- Rows without a `quarantine_ratio` result (no Silver run, or it wrote none) are "pending".
+  With one, a difference between rows read and rows ingested is "unaccounted", shown as an error.
+  Rows lost later inside a job show up as a failed `row_reconciliation` check instead.
+- A source can be picked by its Bronze or its Silver name; the view then shows all its tables.
 - `INFO` rows only carry row counts, so they are not counted as checks.
 """
 
@@ -33,13 +36,24 @@ DAILY_SOURCES = {
     "invoices": "silver_invoices",
     "timesheets": "silver_timesheets",
 }
+# More Silver tables of a source, for the table filter only.
+EXTRA_TABLES = {"employee_surveys": ["silver_survey_answers"]}
 QUARANTINE_LIMIT = 0.08  # assignment §4.3: warn above 8%
 
 LAYERS = ["bronze", "silver", "gold"]
 STATUSES = ["PASS", "WARN", "FAIL"]
-STATUS_COLORS = {"PASS": "#0aac23", "WARN": "#fbb315", "FAIL": "#dc3c3d"}
-KEPT, QUARANTINED, PENDING = "Passed row checks", "Quarantined", "Not checked by Silver"
-ROW_COLORS = {KEPT: "#257de0", QUARANTINED: "#f47230", PENDING: "#a6a6a6"}
+# Blue instead of green for PASS: red and green look alike to color-blind readers.
+STATUS_COLORS = {"PASS": "#6aaef0", "WARN": "#fbb315", "FAIL": "#dc3c3d"}
+MARKS = {"PASS": "✓", "WARN": "!", "FAIL": "✕", "no checks": ""}
+GRID_DAYS = 30  # more columns than this leave no room for the marks
+KEPT, QUARANTINED, PENDING = "Passed row checks", "Quarantined", "No quarantine result"
+UNACCOUNTED = "Unaccounted (missing in Silver)"
+ROW_COLORS = {
+    KEPT: "#257de0",
+    QUARANTINED: "#f47230",
+    PENDING: "#a6a6a6",
+    UNACCOUNTED: "#b5179e",
+}
 
 
 def checks_only(audit: pd.DataFrame) -> pd.DataFrame:
@@ -47,7 +61,12 @@ def checks_only(audit: pd.DataFrame) -> pd.DataFrame:
 
 
 def daily_rows(audit: pd.DataFrame) -> pd.DataFrame:
-    """One row per batch date and daily source: ingested, kept, quarantined and pending rows."""
+    """One row per batch date and daily source.
+
+    ingested = kept + quarantined + pending + unaccounted.
+    `pending`: no Silver `quarantine_ratio` for that day. `unaccounted`: there is one, but Silver
+    read fewer rows than Bronze ingested (a silent loss), or more (negative).
+    """
     bronze = audit[(audit["layer"] == "bronze") & (audit["check_name"] == "row_count")]
     silver = audit[(audit["layer"] == "silver") & (audit["check_name"] == "quarantine_ratio")]
     bronze = bronze[bronze["table_name"].isin(DAILY_SOURCES)]
@@ -65,11 +84,15 @@ def daily_rows(audit: pd.DataFrame) -> pd.DataFrame:
         ),
         on=["batch_date", "silver_table"],
         how="left",
+        indicator=True,
     )
+    has_result = out["_merge"] == "both"
     out[["quarantined", "read"]] = out[["quarantined", "read"]].fillna(0).astype("int64")
     out["kept"] = out["read"] - out["quarantined"]
-    out["pending"] = (out["ingested"] - out["read"]).clip(lower=0)
-    return out.drop(columns="silver_table")
+    difference = out["ingested"] - out["read"]
+    out["pending"] = difference.where(~has_result, 0)
+    out["unaccounted"] = difference.where(has_result, 0)
+    return out.drop(columns=["silver_table", "_merge"])
 
 
 def quarantine_by_source(rows: pd.DataFrame) -> pd.DataFrame:
@@ -100,12 +123,17 @@ def status_grid(audit: pd.DataFrame) -> pd.DataFrame:
     checks = checks_only(audit)
     checks = checks.assign(
         table=checks["layer"] + "." + checks["table_name"],
-        level=checks["status"].map(STATUSES.index),
+        level=checks["status"].map({status: i for i, status in enumerate(STATUSES)}),
     )
     grid = checks.pivot_table(index="table", columns="batch_date", values="level", aggfunc="max")
     # Every calendar day gets a column, so a day that never ran stays blank.
     grid = grid.reindex(columns=pd.date_range(grid.columns.min(), grid.columns.max()))
-    return grid.loc[sorted(grid.index, key=lambda t: (LAYERS.index(t.split(".")[0]), t))]
+    return grid.loc[sorted(grid.index, key=lambda t: (_layer_order(t.split(".")[0]), t))]
+
+
+def _layer_order(layer: str) -> int:
+    """Bronze, Silver, Gold, then any layer this view does not know."""
+    return LAYERS.index(layer) if layer in LAYERS else len(LAYERS)
 
 
 def run_history(audit: pd.DataFrame) -> pd.DataFrame:
@@ -125,9 +153,9 @@ def run_history(audit: pd.DataFrame) -> pd.DataFrame:
 
 
 def with_partner_tables(tables: list[str]) -> set[str]:
-    """Add the Silver table of each chosen Bronze source and the other way round."""
-    pairs = DAILY_SOURCES.items()
-    return set(tables).union(*({b, s} for b, s in pairs if b in tables or s in tables))
+    """Add the other tables of each chosen source: its Bronze table and all its Silver tables."""
+    sources = [{b, s, *EXTRA_TABLES.get(b, [])} for b, s in DAILY_SOURCES.items()]
+    return set(tables).union(*(source for source in sources if source & set(tables)))
 
 
 def _layout(fig: go.Figure, height: int, **kwargs) -> go.Figure:
@@ -141,9 +169,18 @@ def _layout(fig: go.Figure, height: int, **kwargs) -> go.Figure:
 
 
 def _rows_chart(rows: pd.DataFrame) -> go.Figure:
-    daily = rows.groupby("batch_date", as_index=False)[["kept", "quarantined", "pending"]].sum()
+    parts = {
+        "kept": KEPT,
+        "quarantined": QUARANTINED,
+        "pending": PENDING,
+        "unaccounted": UNACCOUNTED,
+    }
+    # Extra rows in one source must not hide missing rows in another one, so only missing rows are
+    # drawn. The error message above the chart lists both.
+    rows = rows.assign(unaccounted=rows["unaccounted"].clip(lower=0))
+    daily = rows.groupby("batch_date", as_index=False)[list(parts)].sum()
     fig = go.Figure()
-    for column, label in (("kept", KEPT), ("quarantined", QUARANTINED), ("pending", PENDING)):
+    for column, label in parts.items():
         if daily[column].sum():
             fig.add_bar(
                 x=daily["batch_date"],
@@ -212,8 +249,10 @@ def _findings_chart(findings: pd.DataFrame) -> go.Figure:
 def _grid_chart(grid: pd.DataFrame) -> go.Figure:
     names = grid.map(lambda v: "no checks" if pd.isna(v) else STATUSES[int(v)])
     # A mark as well as a color, so the status can be read without telling the colors apart.
-    marks = names.replace({"PASS": "", "WARN": "!", "FAIL": "✕", "no checks": ""})
+    marks = names.replace(MARKS)
     colors = [STATUS_COLORS[s] for s in STATUSES]
+    # Thin cells have no room for a mark, and a gap would hide them.
+    roomy = len(grid.columns) <= 2 * GRID_DAYS
     fig = go.Figure(
         go.Heatmap(
             z=grid.to_numpy(),
@@ -223,10 +262,10 @@ def _grid_chart(grid: pd.DataFrame) -> go.Figure:
             zmax=2.5,
             colorscale=[[(i + j) / 3, c] for i, c in enumerate(colors) for j in (0, 1)],
             showscale=False,
-            xgap=2,
+            xgap=2 if roomy else 0,
             ygap=2,
             text=marks.to_numpy(),
-            texttemplate="%{text}",
+            texttemplate="%{text}" if roomy else None,
             textfont=dict(color="#191919"),
             customdata=names.to_numpy(),
             hovertemplate="%{y}<br>%{x}: %{customdata}<extra></extra>",
@@ -234,7 +273,7 @@ def _grid_chart(grid: pd.DataFrame) -> go.Figure:
     )
     _layout(fig, 60 + 26 * len(grid))
     # Not a date axis: with a single day, Plotly would draw its cells one millisecond wide.
-    fig.update_xaxes(type="category", showgrid=False, nticks=15, tickangle=0)
+    fig.update_xaxes(type="category", showgrid=False, nticks=8, tickangle=0)
     fig.update_yaxes(autorange="reversed", showgrid=False)
     return fig
 
@@ -244,6 +283,8 @@ def _load_audit() -> pd.DataFrame:
     """Every click reruns the whole app, so keep the audit table for a minute."""
     audit = query_delta("SELECT * FROM {audit}", audit=AUDIT)
     audit["batch_date"] = pd.to_datetime(audit["batch_date"])
+    # Only PASS, WARN and FAIL are written today. Anything else is not a pass, so show it as FAIL.
+    audit["status"] = audit["status"].where(audit["status"].isin(STATUSES), "FAIL")
     return audit
 
 
@@ -255,7 +296,8 @@ def _filters(audit: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     picked = col_dates.date_input(
         "Batch dates", (first, last), min_value=first, max_value=last, key="dq_dates"
     )
-    layers = col_layers.multiselect("Layers", LAYERS, key="dq_layers")
+    all_layers = sorted(audit["layer"].unique(), key=_layer_order)
+    layers = col_layers.multiselect("Layers", all_layers, key="dq_layers")
     tables = col_tables.multiselect("Tables", sorted(audit["table_name"].unique()), key="dq_tables")
     # The picker returns fewer than two dates while a range is being chosen.
     start, end = (picked[0], picked[-1]) if picked else (first, last)
@@ -313,21 +355,33 @@ def render() -> None:
         f"{rows['quarantined'].sum() / read:.1%}" if read else "–",
         help="Quarantined rows ÷ rows checked by Silver, daily sources only. Includes duplicates.",
     )
-    if read < ingested:
+    if pending := int(rows["pending"].sum()):
         st.caption(
-            f"The quarantine rate covers {read / ingested:.0%} of the ingested rows; "
-            "Silver has not checked the rest yet."
+            f"The quarantine rate leaves out {pending:,} of the {ingested:,} ingested rows: Silver "
+            "has not run for them, or its run wrote no quarantine result."
         )
 
     st.markdown("#### Rows ingested vs. quarantined")
     if rows.empty:
         st.info("There are no Bronze row counts of daily sources for this selection.")
     else:
+        lost = rows[rows["unaccounted"] != 0]
+        if not lost.empty:
+            st.error(
+                "Silver ran but did not read the same number of rows as Bronze ingested, so rows "
+                "were lost, or Bronze was reloaded without re-running its DQ gate and Silver:"
+            )
+            st.dataframe(
+                lost.assign(batch_date=lost["batch_date"].dt.date)[
+                    ["batch_date", "source", "ingested", "read", "unaccounted"]
+                ],
+                hide_index=True,
+            )
         left, right = st.columns([3, 2])
         left.plotly_chart(_rows_chart(rows), key="dq_rows_chart")
         rates = quarantine_by_source(rows)
         if rates.empty:
-            right.info("Silver has not read any of these rows yet.")
+            right.info("Silver has no quarantine results for these rows yet.")
         else:
             right.plotly_chart(_rate_chart(rates), key="dq_rate_chart")
         st.caption(
@@ -356,11 +410,17 @@ def render() -> None:
         )
 
     st.markdown("#### Run history")
+    grid = status_grid(audit)
+    if len(grid.columns) > GRID_DAYS and not st.toggle(
+        f"Show all {len(grid.columns)} days", key="dq_all_days"
+    ):
+        grid = grid[grid.columns[-GRID_DAYS:]]
     st.caption(
-        "Worst result per table and day. Green = passed, ! = warning, ✕ = failed, "
-        "blank = no checks that day. With many days the marks are hidden: hover over a cell."
+        f"Worst result per table and day, {grid.columns[0].date()} to {grid.columns[-1].date()}. "
+        "✓ = passed, ! = warning, ✕ = failed, blank = no checks that day. With many days the marks "
+        "do not fit: hover over a cell, or read the results as text in the table above and in Runs."
     )
-    st.plotly_chart(_grid_chart(status_grid(audit)), key="dq_grid_chart")
+    st.plotly_chart(_grid_chart(grid), key="dq_grid_chart")
     history = run_history(audit)
     with st.expander("Runs"):
         st.dataframe(history.assign(batch_date=history["batch_date"].dt.date), hide_index=True)

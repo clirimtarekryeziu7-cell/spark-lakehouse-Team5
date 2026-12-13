@@ -353,11 +353,12 @@ The QA reviewer recomputed the numbers with DuckDB.
 
 | Check | Result |
 | :--- | :--- |
-| Quarantine rate, daily sources | 12.0% = 9,702 / 80,862 rows checked by Silver (75% of the 108,158 ingested rows; the page shows this share) |
+| Quarantine rate, daily sources | 10.1% = 9,702 / 96,462 rows with a Silver quarantine result (of 108,158 ingested; the other 11,696 are Finance, not run locally) |
 | `timesheets` / `employee_surveys` | 26.6% (9,657 / 36,368) / 5.7% (45 / 787) |
-| Checks passed, warnings, failures | 96.5% of 847, 30, 0 without the rows that older local runs left under old table names (with them: 93.7% of 945, 60, 0) |
-| Tests | `tests/test_reporting_dq_health.py`, 6 passed: rows add up to the ingested rows, findings, run history, days that never ran stay blank, filters |
-| Look | Checked in a browser, light and dark. A real FAIL has not occurred yet; only the tests cover it |
+| Checks passed, warnings, failures | 96.7% of 914, 30, 0 (after the 98 rows that older local runs had left under old table names were deleted) |
+| Tests | `tests/test_reporting_dq_health.py`, 13 passed: rows add up to the ingested rows, lost or extra rows in Silver are an error, findings, run history, last 30 days by default, days that never ran stay blank, filters, unknown status or layer |
+| PR #12 review | Fixed: lost rows separated from rows without a quarantine result (0 lost in the 14 days); ✓ for passed and blue instead of green, so the statuses differ for color-blind readers; last 30 days by default; unknown status / layer no longer crashes the page; `employee_surveys` also selects the answers |
+| Look | Checked in a browser, light and dark, also with a made-up 200-day audit table that has one FAIL and 900 lost rows. A real FAIL has not occurred yet |
 
 ## 7. Full 200-day backfill & holdout readiness
 _To fill after the full backfill._ HR targets from SANITY_CHECKS (200 days): **1,399** SCD2 versions, **113**
