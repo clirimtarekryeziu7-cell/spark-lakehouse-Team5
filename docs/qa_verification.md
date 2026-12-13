@@ -20,8 +20,8 @@
 | Gold | `gold_project_profitability` (+ `_summary`) | Cli | Done — verified on 14-day slice in Docker (§4.3); 200-day run pending |
 | Gold | `gold_department_finance` | Cli | Done — incl. headcount & utilization, verified on 14-day slice in Docker (§4.3); 200-day run pending |
 | Gold | `gold_client_engagement` | Li | |
-| DQ | DQ gate tasks (`dq_bronze_gate`, `dq_silver_gate`, `dq_gold_gate`) wiring | _TBD_ | |
-| Orchestration | DAG wiring, backfill idempotency | _TBD_ | |
+| DQ | DQ gate tasks (`dq_bronze_gate`, `dq_silver_gate`, `dq_gold_gate`) wiring | Hnin | Done — §6.2 |
+| Orchestration | DAG wiring, backfill idempotency | Hnin | Wired except `gold_project_profitability` and `gold_client_engagement`; verified on Jan 8–10 (§6.2); 200-day backfill pending (§7) |
 | Reporting | View 2 (HR, Attrition & eNPS) | Hnin | Not started |
 | Reporting | View 4 (Pipeline & Data Quality) | Hnin | Done — checked on the 14-day audit table |
 | Reporting | View 1 (Finance & Project Profitability) | Cli | Built; smoke-tested (`tests/test_reporting_finance.py`) and checked on the 14-day real data |
@@ -453,6 +453,25 @@ repeated-survey rule is only covered by tests.
 
 Open: how churn is evaluated on the holdout, which has no surveys (`docs/architecture.md` §2.3). The real attrition and churn labels can only be checked on the 200-day backfill (113 departures, wave 2; about 40
 wave-1 employees with `churned_within_quarter = 1`, counted from the landing files).
+
+### 6.2 Airflow DAG & DQ gates (Hnin)
+
+Run on 2026-12-13 with `airflow dags backfill` (LocalExecutor, Spark master + 1 worker) into an empty lakehouse and its
+own Airflow database. Design: `docs/architecture.md` §7.1.
+
+| Check | Result |
+| :--- | :--- |
+| Jan 8 (no surveys), Jan 9 (first survey day), Jan 10 (Saturday, no `fx_rates` file) | 3 × 25 tasks succeeded, every one on the first try; 24, 31 and 36 minutes |
+| Re-run of Jan 9 after Jan 10 | 25 tasks succeeded. All 36 tables have the same row counts, `dq_audit_results` has 385 rows before and after and no duplicate check. Content is equal except `_batch_date` of the full-load tables and `total_count` of 8 Jan 9 audit rows on SCD2 / Gold tables (they now include Jan 10), all still PASS |
+| Silver gate for Jan 8 after surveys exist | Passed: 8 tables expected, survey tables not among them |
+| A failed task blocks the rest | In a first attempt all Bronze jobs failed (next row): 2 retries each, everything after them `upstream_failed`, nothing further ran |
+| Airflow and Spark user | Airflow ran as 50000 and the worker as 185, so no job could write. Now both are 185. Start on an empty database checked: admin user is created (with the old `airflow-init` it was not, while init still exited 0) |
+| Tests | `test_dag_landing.py` (3), `test_dq_layer_gate.py` (9), `test_dag_structure.py` (9, needs the Airflow image, skipped in CI) |
+| QA review | `lakehouse-qa-reviewer`: 1 blocker (`airflow-init`, above) and gate gaps fixed: partial re-run of Jan 1–8, empty `silver_clients` / `silver_projects`, churn features without wave 1 |
+
+Not covered: `gold_project_profitability`, `gold_client_engagement`, native Linux, and a gate stopping a real Airflow
+run on bad data (only tested in pytest). The run was made before PR #14 (clients are checked before they are written,
+`expected_schema` for the CRM tables).
 
 ### Dashboard view 4: Pipeline & Data Quality Health (Hnin)
 `reporting/views/dq_health.py`, checked 2026-12-13 on the 14-day local `dq_audit_results` (Finance Silver not run locally).

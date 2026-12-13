@@ -41,7 +41,9 @@ x-airflow-common: &airflow-common
     - ./lakehouse:/opt/workspace/lakehouse
     - ./tests:/opt/workspace/tests
     - ./scripts:/opt/workspace/scripts
-  user: "${AIRFLOW_UID:-50000}:0"
+  # Same user as the Spark containers (185): the Spark worker writes into table folders that the
+  # Airflow task created, so with different users every write fails.
+  user: "${AIRFLOW_UID:-185}:0"
   networks:
     - lakehouse-net
 
@@ -124,8 +126,10 @@ services:
     entrypoint: ["/bin/bash", "-c"]
     command:
       - |
-        airflow db migrate
-        airflow users create \
+        set -e
+        # /entrypoint gives the user a name; without one (UID 185) the airflow command stops.
+        /entrypoint airflow db migrate
+        /entrypoint airflow users create \
           --username "${AIRFLOW_ADMIN_USER:-admin}" \
           --password "${AIRFLOW_ADMIN_PASSWORD:-admin}" \
           --firstname Admin \

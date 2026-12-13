@@ -279,7 +279,7 @@ batch (§4.3 wording); tables with duplicates also report them separately as `du
 | Layer | Table | Check Name | Severity | Rule / Threshold | Action on Failure |
 | :--- | :--- | :--- | :---: | :--- | :--- |
 | Bronze | `employees`, `timesheets`, `invoices`, `expenses`, `crm_events` | `non_empty_partition` | `ERROR` | `_batch_date` partition has > 0 rows | Fail `dq_bronze_gate` |
-| Bronze | `fx_rates` | `non_empty_partition` | `ERROR` | > 0 rows on weekdays; empty allowed Sat/Sun (§4.3 hard check). The ingest job only logs a WARN for a missing weekday file; this gate is what stops the pipeline, so the failure lands in `dq_audit_results`. A weekday holiday in the holdout would need a holiday allow-list here. | Fail `dq_bronze_gate` |
+| Bronze | `fx_rates` | `non_empty_partition` | `ERROR` | > 0 rows on weekdays; empty allowed Sat/Sun (§4.3 hard check). The ingest job only logs a WARN for a missing weekday file; this gate stops the pipeline. In the DAG, `sense_landing_files` already stops earlier when the file never arrives (no audit row then). A weekday holiday in the holdout would need an allow-list in both places. | Fail `dq_bronze_gate` |
 | Bronze | all tables with `_corrupt_record` (all except `clients`, `timesheets`) | `corrupt_records` | `WARN` | `_corrupt_record IS NOT NULL` count = 0 (malformed source rows kept in Bronze; "zero silent data loss") | Log; Silver quarantines them with `malformed_record` |
 | Bronze | `clients`, `projects`, `survey_questions` | `non_empty_partition` | `ERROR` | Snapshot has > 0 rows | Fail `dq_bronze_gate` |
 | Bronze | all 10 tables (`employee_surveys` only gets this one) | `row_count` | `INFO` | Always `PASS`; `total_count` = rows in the batch (feeds dashboard view 4) | Log only |
@@ -371,4 +371,33 @@ batch (§4.3 wording); tables with duplicates also report them separately as `du
 
 ## 7. Orchestration & Reporting Layer Design
 
-<!-- TODO: Summarize your Airflow DAG schedule, task dependencies, retry/timeout policies, Gold mart refresh pattern, and how DuckDB reads Delta tables in Streamlit. -->
+### 7.1 Airflow DAG `medallion_daily_pipeline` (owner: Hnin)
+
+```text
+sense_landing_files
+  → bronze_ingest     clients · reference · hr · finance · crm_surveys
+  → dq_bronze_gate
+  → silver_transform  clients → projects, crm_events
+                      projects + employees_scd2 → timesheets
+                      projects + fx_rates → invoices_expenses
+                      employees_scd2 → surveys
+  → dq_silver_gate
+  → gold_marts        department_finance · hr_enps_analytics · employee_churn_features · hr_attrition · survey_comments
+                      (placeholders: project_profitability, client_engagement)
+  → dq_gold_gate → refresh_reporting_layer
+```
+
+| Topic | Choice |
+| :--- | :--- |
+| Schedule | `@daily`, `catchup=False`. Every job gets the logical date `{{ ds }}` as `--batch-date`. The data is historical, so the DAG stays paused and dates are run with `airflow dags backfill` (runbook §4) |
+| Landing check | Waits up to 10 minutes (checks every 60 s, without keeping a worker slot) for the full-load files and that date's daily files. `fx_rates` on weekdays only; surveys are never waited for because they only come on wave days |
+| Concurrency | One DAG run and one task at a time. `silver_employees_scd2` and the Gold marts are rebuilt from all dates, all Silver and Gold jobs write to `dq_audit_results`, and Delta on a shared local folder has no protection against two writers. The graph is still parallel: with object storage and a lock provider only `max_active_tasks` has to change |
+| Retries | 2 retries after 2 minutes (gates: 1), 30-minute timeout per task, and a failure callback that logs DAG, task, date, run and error. A job replaces its own date or rebuilds its whole table, so a retry never duplicates rows |
+| Gates | Bronze: `dq_bronze_gate.py` runs the checks itself. Silver and Gold: the jobs check their own output and fail on an `ERROR` before publishing (`silver_clients`: since PR #14); `dq_layer_gate.py` then reads `dq_audit_results` for the date and stops the run if an expected table has no results from this run, a required check is missing, `silver_clients` or `silver_projects` is empty, or any `ERROR` check failed. `WARN` never stops the run |
+| Before the first wave | Jan 1–8 has no survey table, so the gates do not expect the survey tables and HR marts on those days, also when one is re-run later. `gold_employee_churn_features` needs wave 1, so run the holdout on top of the 200 days, not in an empty lakehouse |
+| New Gold mart | Wire its task and add the table to `EXPECTED_TABLES` in `spark_jobs/common/dq_layer_gate.py` |
+
+### 7.2 Reporting
+
+<!-- TODO: Gold mart refresh pattern and how DuckDB reads Delta tables in Streamlit. -->
+`refresh_reporting_layer` does nothing: the dashboard reads the live Delta tables, so there is no copy to refresh.
