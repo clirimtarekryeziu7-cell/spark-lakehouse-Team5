@@ -13,7 +13,7 @@
 | :--- | :--- | :--- | :--- |
 | Bronze | Ingest all 10 datasets, metadata cols, idempotent | Hnin | Done — verified on 14-day slice |
 | HR | `silver_employees_scd2`, `silver_timesheets` (+ quarantine) | Hnin | Done — verified on 14-day slice; 200-day run in §7 (pending) |
-| eNPS | `silver_survey_responses`, `silver_survey_answers` (+ quarantine) | Hnin | Done — verified on 14-day slice; 200-day run in §7 (pending) |
+| eNPS | `silver_survey_responses`, `silver_survey_answers` (+ quarantine) | Hnin | Done — verified on the 14-day slice and all 16 survey days (§3) |
 | Finance | `silver_fx_rates_daily`, `silver_invoices`, `silver_expenses` (+ quarantine), `gold_department_finance` | Cli | Silver done — 14-day slice matches SANITY_CHECKS; Gold expense metrics done, headcount/utilization wait for HR |
 | CRM | `silver_clients`, `silver_projects`, `silver_crm_events` + skew evidence | Li | Done — verified on 14-day slice and 200 days |
 | Gold | `gold_hr_enps_analytics`, `gold_employee_churn_features` (+ `gold_hr_attrition`, `gold_survey_comments`) | Hnin | Not started |
@@ -212,10 +212,25 @@ so those runs are no-ops with no audit rows.
 | `enps_score` vs Q01 | – | 0 mismatches (`enps_matches_q01` PASS) |
 | eNPS categories | – | Detractor 543 · Passive 146 · Promoter 53 |
 | Survey wave | Jan 9–16 = wave 1 | All 742 responses wave 1, `survey_date` Jan 9–14, contiguous (`survey_wave_contiguous` PASS) |
-| DQ audit | – | 20 checks a day; all ERROR checks PASS, incl. `question_catalog_valid`. WARN only `duplicate_rate` on 3 of the 6 wave days (> 5%). Answer quarantine ratio ~0.5%, response ratio 4.5–7.7% a day (45 ÷ 787 ≈ 5.7%; all quarantined rows incl. duplicates, the team definition), missing comments ~0.8%, answer count, cross-batch id, one response per employee per wave: all PASS. `unknown_emp_id`: 0 of 746. Counts identical to the runs before the QA fixes. |
+| DQ audit | – | 22 checks a day; all ERROR checks PASS, incl. `question_catalog_valid`. WARN only `duplicate_rate` on 3 of the 6 wave days (> 5%). Answer quarantine ratio ~0.5%, response ratio 4.5–7.7% a day (45 ÷ 787 ≈ 5.7%; all quarantined rows incl. duplicates, the team definition), missing comments ~0.8%, answer count, cross-batch id, one response per employee per wave: all PASS. `unknown_emp_id`: 0 of 746. `survey_date_matches_batch`, `post_termination_survey`: 0. Counts identical to the runs before the QA fixes. |
+| Re-run of all 14 days with the PR #9 review fixes (2026-12-13) | 742 / 7,422 / 45 / 38 | Same counts ✅; `survey_date` filled on every answer and equal to `_batch_date`. The existing answers table got the new column through the one-time schema merge in `docs/architecture.md` §2 |
 | Re-run `2026-01-12` on real data | – | Responses, answer and quarantine counts and audit row count identical ✅ |
-| Tests | – | `tests/test_enps_silver_surveys.py`, 11 passed: exact and near duplicates (latest wins); all eNPS categories; eNPS -1, 11 and non-numeric (response quarantined, valid answers kept); broken answers JSON; malformed record; missing `survey_id`; bad `submitted_at`; `survey_id`/`emp_id` mismatch (answers quarantined as `invalid_parent_response`); out-of-range, non-integer, unknown-question, wrong-dimension and repeated answers; blank / NULL comments; 9-answer response; all ERROR checks; broken catalog fails the gate with nothing published; resubmission on another day and second response in a wave WARN; wave gap WARN; empty wave day; re-run idempotency; schemas; no-op before the first wave; unknown or not-yet-hired employee, `invalid_survey_id` and `invalid_survey_date` (response and answers quarantined); missing `silver_employees_scd2` fails with a clear message |
-| QA review | – | `lakehouse-qa-reviewer`: no blockers. Fixed: answers of identity-invalid parents quarantined; `question_catalog_valid` ERROR; cross-batch and per-wave holdout WARNs; reconciliation from the written frames; `invalid_survey_date`; answer-count WARN; Q01 check counts a missing Q01; raw-value row hash; doc nits. Second review (PR #9): no blockers. Fixed: `unknown_emp_id` rule and WARN (same rule as timesheets); out-of-range score counts below; tests for invalid survey id/date |
+| Tests | – | `tests/test_enps_silver_surveys.py`, 13 passed: exact and near duplicates (latest wins); all eNPS categories; eNPS -1, 11 and non-numeric (response quarantined, valid answers kept); broken answers JSON; malformed record; missing `survey_id`; bad `submitted_at`; `survey_id`/`emp_id` mismatch (answers quarantined as `invalid_parent_response`); out-of-range, non-integer, unknown-question, wrong-dimension and repeated answers; blank / NULL comments; 9-answer response; all ERROR checks; broken catalog fails the gate with nothing published; resubmission on another day and second response in a wave WARN; wave gap WARN; empty wave day; re-run idempotency; schemas; no-op before the first wave; unknown or not-yet-hired employee, `invalid_survey_id` and `invalid_survey_date` (response and answers quarantined); missing `silver_employees_scd2` fails with a clear message; empty question catalog fails the gate and keeps the published answers; date mismatch and survey on / after the termination date WARN and are kept; employee with two SCD2 versions; `survey_date` on every answer |
+| QA review | – | `lakehouse-qa-reviewer`: no blockers. Fixed: answers of identity-invalid parents quarantined; `question_catalog_valid` ERROR; cross-batch and per-wave holdout WARNs; reconciliation from the written frames; `invalid_survey_date`; answer-count WARN; Q01 check counts a missing Q01; raw-value row hash; doc nits. Second review (PR #9): no blockers. Fixed: `unknown_emp_id` rule and WARN (same rule as timesheets); out-of-range score counts below; tests for invalid survey id/date. Teammate review (PR #9): an empty question catalog passed the gate (fixed); `survey_date` added to `silver_survey_answers`; two WARNs added (`survey_date_matches_batch`, `post_termination_survey`); both waves run through Spark (below) |
+
+**All 16 survey days, both waves (2026-12-13):** run through Spark into a separate lakehouse with the code of the PR #9
+review fixes: Bronze employees 2026-01-01..02-27, one SCD2 build, then `transform_surveys.py` for each survey day. These
+are all the survey files of the 200 days. Expected values were counted from the landing files.
+
+| Check | Expected | Result |
+| :--- | ---: | :--- |
+| Raw submissions / distinct `survey_id` | 2,059 / 1,954 | 2,059 / 1,954 ✅ (105 duplicate copies quarantined) |
+| Valid responses | 1,943 | 1,943 ✅: wave 1 = 990 (65 Promoter · 187 Passive · 738 Detractor), wave 2 = 953 (64 · 163 · 726) |
+| `enps_score_out_of_range` | 11 | 11 ✅ |
+| Exploded answers | 19,540 | 19,540 ✅ = 19,431 Silver + 109 quarantine (all `score_out_of_range`) |
+| Valid answers of quarantined responses | 99 | 99 ✅ (why Gold must not inner-join answers to responses) |
+| `quarantine_ratio` > 8% | 2026-02-24 (9 / 112 = 8.04%) | WARN on that day only ✅; the other days are 3.8–7.7% |
+| DQ audit | 22 checks × 16 days | 352 rows ✅; all ERROR checks PASS. The only other WARN is `duplicate_rate` (> 5%) on 8 days. `unknown_emp_id`, `survey_date_matches_batch`, `post_termination_survey`, cross-batch id and one response per wave: 0 |
 
 **Decision: out-of-range `enps_score`.** The response is quarantined (it can't be categorised and would distort
 eNPS), but its other 9 answers are valid and stay in `silver_survey_answers`, so driver averages keep them. Gold
@@ -223,15 +238,14 @@ computes eNPS from `silver_survey_responses` and driver averages from `silver_su
 only `enps_score_out_of_range` / `invalid_enps_score`: a response quarantined for anything else (emp mismatch, bad
 timestamp, missing id, malformed) sends all its answers to quarantine as `invalid_parent_response`.
 
-**Surveys after termination:** a survey dated on or after the employee's `termination_date` would be kept, because a
-terminated employee still has an open SCD2 version (timesheets quarantine this as `post_termination_entry`). It occurs
-0 times in the 200-day landing files.
+**Surveys after termination:** a survey dated on or after the employee's `termination_date` is kept, because a
+terminated employee still has an open SCD2 version (timesheets quarantine this as `post_termination_entry`), and counted
+by the `post_termination_survey` WARN. It occurs 0 times in the 200-day landing files.
 
 **Holdout guards (QA review):** no `survey_id` spans two batches and no employee answers twice in a wave in the 200
 days (reviewer checked all 2,059 raw rows). The job now WARNs if either happens (`cross_batch_duplicate_survey_id`,
-`one_response_per_emp_per_wave`) and fails on a broken question catalog (`question_catalog_valid` ERROR). Wave 2
-(Feb 20–27) is only covered by tests so far; check it in the 200-day backfill. Out-of-range `enps_score` values to
-expect over 200 days (distinct `survey_id`, counted from the landing files): Wave 1 has 4 × `-1` and 1 × `11` (the `11` is
+`one_response_per_emp_per_wave`) and fails on a broken or empty question catalog (`question_catalog_valid` ERROR).
+Out-of-range `enps_score` values over the 200 days (distinct `survey_id`, counted from the landing files): Wave 1 has 4 × `-1` and 1 × `11` (the `11` is
 on Jan 16, outside the 14-day slice); Wave 2 has 3 × `-1` and 3 × `11`.
 
 ## 4. Finance (Cli)

@@ -26,14 +26,16 @@ partitions and writes only the audit rows.
    `dimension_mismatch`,
    `invalid_numeric_score`, `score_out_of_range` (outside `[scale_min, scale_max]`),
    `duplicate_question_in_response`. Blank / NULL `written_answer` is not an error: it becomes
-   NULL with `has_written_comment = false`.
+   NULL with `has_written_comment = false`. Each answer carries the parent's `survey_date`.
 
 DQ (`dq_audit_results`): ERROR before any write — question catalog valid, row reconciliation
 (Bronze = Silver + quarantine, for responses and answers), expected schema, not-null / unique
 keys. WARN — duplicate rate (> 5%), quarantine ratios (> 8%), missing written comments (> 5%),
 `enps_score` vs Q01 mismatch (> 0), answer count vs catalog size (> 0), survey-wave date
 contiguity (> 0 gaps), `survey_id` already in another batch (> 0), more than one response per
-employee per wave (> 0), unknown employees (> 0). `row_count` INFO for both tables.
+employee per wave (> 0), unknown employees (> 0), `survey_id` date different from the batch date
+(> 0), surveys on or after the employee's termination date (> 0; kept). `row_count` INFO for both
+tables.
 
 Requires `silver_employees_scd2` first. (DAG wiring is still to do: Phase 5.)
 
@@ -120,6 +122,8 @@ SILVER_SURVEY_ANSWERS_SCHEMA = StructType(
         StructField("survey_id", StringType()),
         StructField("emp_id", StringType()),
         StructField("survey_wave", IntegerType()),
+        # Copied from the response, so consumers can place an answer in time without a join.
+        StructField("survey_date", DateType()),
         StructField("question_id", StringType()),
         StructField("dimension", StringType()),
         StructField("numeric_score", IntegerType()),
@@ -220,6 +224,9 @@ def evaluate_responses(batch_df: DataFrame, employees_scd2: DataFrame) -> DataFr
         .distinct()
     )
     typed = typed.join(covered, ["emp_id", "_survey_date"], "left")
+    # Earliest termination known for the employee, as in timesheets (only a WARN here).
+    left_on = employees_scd2.groupBy("emp_id").agg(F.min("termination_date").alias("_left_on"))
+    typed = typed.join(left_on, "emp_id", "left")
 
     corrupt = F.col(CORRUPT_RECORD_COL).isNotNull() if has_corrupt else F.lit(False)
     rules = F.array(
@@ -300,6 +307,7 @@ def evaluate_answers(evaluated: DataFrame, questions: DataFrame) -> DataFrame:
         "survey_id",
         "emp_id",
         F.col("_survey_wave").alias("survey_wave"),
+        F.col("_survey_date").alias("survey_date"),
         BATCH_DATE_COL,
         parent_ok.alias("_parent_ok"),
         F.posexplode("_answers").alias("answer_position", "_a"),
@@ -307,6 +315,7 @@ def evaluate_answers(evaluated: DataFrame, questions: DataFrame) -> DataFrame:
         "survey_id",
         "emp_id",
         "survey_wave",
+        "survey_date",
         BATCH_DATE_COL,
         "_parent_ok",
         "answer_position",
@@ -478,6 +487,12 @@ def run(
         unknown_employees = evaluated.filter(
             ~is_dup & F.array_contains("dq_reasons", "unknown_emp_id")
         ).count()
+        date_mismatch = evaluated.filter(
+            ~is_dup & (F.col("_survey_date") != F.col(BATCH_DATE_COL))
+        ).count()
+        post_termination = evaluated.filter(
+            ~is_dup & (F.col("_survey_date") >= F.col("_left_on"))
+        ).count()
         # Answers that should come out: every element of every kept copy's answers array.
         expected_answers = int(
             evaluated.filter((F.col("_dup_rank") == 1) & F.col("_answers").isNotNull())
@@ -533,7 +548,7 @@ def run(
         results = [
             check_rate(
                 catalog_bad,
-                catalog_total,
+                max(catalog_total, 1),  # check_rate passes when the total is 0
                 check_name="question_catalog_valid",
                 severity="ERROR",
                 table_name=ANSWERS_TABLE,
@@ -640,6 +655,20 @@ def run(
                 unknown_employees,
                 raw_count - duplicate_count,
                 check_name="unknown_emp_id",
+                table_name=RESPONSES_TABLE,
+                **common,
+            ),
+            check_rate(
+                date_mismatch,
+                raw_count - duplicate_count,
+                check_name="survey_date_matches_batch",
+                table_name=RESPONSES_TABLE,
+                **common,
+            ),
+            check_rate(
+                post_termination,
+                raw_count - duplicate_count,
+                check_name="post_termination_survey",
                 table_name=RESPONSES_TABLE,
                 **common,
             ),
