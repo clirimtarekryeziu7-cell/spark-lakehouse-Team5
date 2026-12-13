@@ -125,7 +125,14 @@ with DAG(
 
     with TaskGroup(group_id="gold_marts") as gold_marts:
         # TODO: Replace placeholders with parallel Gold mart PySpark tasks.
-        gold_project_profitability_todo = EmptyOperator(task_id="gold_project_profitability_todo")
+        gold_project_profitability = BashOperator(
+            task_id="gold_project_profitability",
+            bash_command=(
+                'spark-submit --master "${SPARK_MASTER_URL:-spark://spark-master:7077}" '
+                "/opt/workspace/spark_jobs/gold/build_project_profitability.py "
+                '--batch-date "{{ ds }}" --run-id "{{ run_id }}"'
+            ),
+        )
         gold_department_finance = BashOperator(
             task_id="gold_department_finance",
             bash_command=(
