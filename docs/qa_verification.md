@@ -334,6 +334,8 @@ spark-submit $J/build_department_finance.py --batch-date 2026-01-14
 | Available hours, e.g. Consulting | 318 × 10 weekdays × 8 = 25,440 | 25,440 ✅ |
 | Billable utilization by department | ≤ 100% | 82.7% (Operations) – 88.0% (Consulting) ✅ |
 | Gold audit status | no FAIL | no FAIL. WARN: `budget_overrun` on 1 of 800 projects (a business signal) ✅ |
+| Re-run an old date (fix for Hnin's review): `build_department_finance.py --batch-date 2026-01-05` after the 2026-01-14 run, code at 33b0625 | same mart; Data utilization stays 86.0% (was 286.7% before the fix) | identical 42 rows, Data 86.0%, all six departments unchanged ✅ |
+| `hours_without_capacity` on that re-run | 0 of 26,711 timesheets | 0 of 26,711 ✅; 14 Gold checks, no FAIL, no WARN |
 
 ## 5. CRM (Li)
 
