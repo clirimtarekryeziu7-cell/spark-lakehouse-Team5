@@ -8,7 +8,8 @@ partitions and writes only the audit rows.
 1. Dedup by `survey_id`: valid copy first, latest `submitted_at`, then a whole-row hash. Extra
    copies are quarantined as `duplicate_survey_id` (plus any rule they also break).
 2. Rules: `malformed_record`, `missing_survey_id`, `invalid_survey_id` (not
-   `SRV-<yyyymmdd>-<wave>-<nnnn>`), `missing_emp_id`, `survey_id_emp_mismatch`,
+   `SRV-<yyyymmdd>-<wave>-<nnnn>`), `missing_emp_id`, `unknown_emp_id` (no
+   `silver_employees_scd2` version covers the survey date), `survey_id_emp_mismatch`,
    `invalid_survey_date` (not a calendar date), `invalid_submitted_at`, `invalid_enps_score`
    (not an integer), `enps_score_out_of_range`
    (outside the Q01 scale 0-10), `invalid_answers` (JSON not parseable / empty).
@@ -32,7 +33,9 @@ DQ (`dq_audit_results`): ERROR before any write — question catalog valid, row 
 keys. WARN — duplicate rate (> 5%), quarantine ratios (> 8%), missing written comments (> 5%),
 `enps_score` vs Q01 mismatch (> 0), answer count vs catalog size (> 0), survey-wave date
 contiguity (> 0 gaps), `survey_id` already in another batch (> 0), more than one response per
-employee per wave (> 0). `row_count` INFO for both tables.
+employee per wave (> 0), unknown employees (> 0). `row_count` INFO for both tables.
+
+Requires `silver_employees_scd2` first. (DAG wiring is still to do: Phase 5.)
 
 Quarantine rows hold the Bronze values after trimming (blank -> NULL); the raw row stays in
 Bronze. Before the first wave (no Bronze table yet) the run is a no-op and writes no audit rows.
@@ -159,7 +162,7 @@ def enps_category(score: Column) -> Column:
     )
 
 
-def evaluate_responses(batch_df: DataFrame) -> DataFrame:
+def evaluate_responses(batch_df: DataFrame, employees_scd2: DataFrame) -> DataFrame:
     """Type, validate and dedup Bronze survey submissions; one output row per input row."""
     has_corrupt = CORRUPT_RECORD_COL in batch_df.columns
     # Whole-row hash over the *raw* Bronze values (minus the per-run `_ingested_at`): the final,
@@ -198,6 +201,26 @@ def evaluate_responses(batch_df: DataFrame) -> DataFrame:
         .withColumn("_answers", F.from_json(F.col("answers"), ANSWERS_JSON_SCHEMA))
     )
 
+    # Does an employee version cover the survey date? Same point-in-time rule as timesheets.
+    # Distinct (employee, date) pairs, so the join can't multiply rows.
+    versions = employees_scd2.select(
+        F.col("emp_id").alias("_v_emp_id"),
+        F.col("valid_from").alias("_v_from"),
+        F.col("valid_to").alias("_v_to"),
+    )
+    covered = (
+        typed.select("emp_id", "_survey_date")
+        .distinct()
+        .join(
+            versions,
+            (F.col("emp_id") == F.col("_v_emp_id"))
+            & F.col("_survey_date").between(F.col("_v_from"), F.col("_v_to")),
+        )
+        .select("emp_id", "_survey_date", F.lit(True).alias("_has_version"))
+        .distinct()
+    )
+    typed = typed.join(covered, ["emp_id", "_survey_date"], "left")
+
     corrupt = F.col(CORRUPT_RECORD_COL).isNotNull() if has_corrupt else F.lit(False)
     rules = F.array(
         F.when(corrupt, F.lit("malformed_record")),
@@ -206,6 +229,13 @@ def evaluate_responses(batch_df: DataFrame) -> DataFrame:
         # Well-formed id but not a real calendar date (e.g. SRV-20261399-...).
         F.when(F.col("_sid_ok") & F.col("_survey_date").isNull(), F.lit("invalid_survey_date")),
         F.when(F.col("emp_id").isNull(), F.lit("missing_emp_id")),
+        # Without a survey date there is nothing to look up; that row is quarantined anyway.
+        F.when(
+            F.col("emp_id").isNotNull()
+            & F.col("_survey_date").isNotNull()
+            & F.col("_has_version").isNull(),
+            F.lit("unknown_emp_id"),
+        ),
         F.when(
             F.col("_sid_ok")
             & F.col("emp_id").isNotNull()
@@ -400,6 +430,7 @@ def run(
 
     bronze_path = join_path(lakehouse, "bronze", "employee_surveys")
     questions_path = join_path(lakehouse, "bronze", "survey_questions")
+    scd2_path = join_path(lakehouse, "silver", "silver_employees_scd2")
     responses_path = join_path(lakehouse, "silver", RESPONSES_TABLE)
     answers_path = join_path(lakehouse, "silver", ANSWERS_TABLE)
     q_responses_path = join_path(lakehouse, "silver_quarantine", "survey_responses")
@@ -417,13 +448,17 @@ def run(
     if not DeltaTable.isDeltaTable(spark, bronze_path):
         logger.info("No bronze/employee_surveys yet (before the first wave); nothing to do.")
         return zeros
+    if not DeltaTable.isDeltaTable(spark, scd2_path):
+        raise FileNotFoundError(
+            f"{scd2_path} not found: run transform_employees_scd2 before transform_surveys."
+        )
 
     batch = spark.read.format("delta").load(bronze_path).where(partition_predicate(batch_date))
     raw_count = batch.count()
     questions = spark.read.format("delta").load(questions_path)
     catalog_bad, catalog_total = catalog_problems(questions)
     catalog_size = typed_catalog(questions).select("question_id").distinct().count()
-    evaluated = evaluate_responses(batch).cache()
+    evaluated = evaluate_responses(batch, spark.read.format("delta").load(scd2_path)).cache()
     answers_eval = evaluate_answers(evaluated, questions).cache()
     try:
         responses = build_responses(evaluated)
@@ -440,6 +475,9 @@ def run(
         resp_quarantine_count = resp_quarantine.count()
         duplicate_count = evaluated.filter(is_dup).count()
         resp_invalid = resp_quarantine_count - duplicate_count
+        unknown_employees = evaluated.filter(
+            ~is_dup & F.array_contains("dq_reasons", "unknown_emp_id")
+        ).count()
         # Answers that should come out: every element of every kept copy's answers array.
         expected_answers = int(
             evaluated.filter((F.col("_dup_rank") == 1) & F.col("_answers").isNotNull())
@@ -595,6 +633,13 @@ def run(
                 repeat_respondents,
                 response_count,
                 check_name="one_response_per_emp_per_wave",
+                table_name=RESPONSES_TABLE,
+                **common,
+            ),
+            check_rate(
+                unknown_employees,
+                raw_count - duplicate_count,
+                check_name="unknown_emp_id",
                 table_name=RESPONSES_TABLE,
                 **common,
             ),

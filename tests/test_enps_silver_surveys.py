@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from collections import Counter
 from pathlib import Path
 
@@ -130,10 +131,20 @@ def _surveys(spark, root: Path, day: str, rows: list[tuple]) -> None:
     )
 
 
+def _employees(spark, root: Path) -> None:
+    """EMP_0001..EMP_0020 exist from the start; EMP_0021 is only hired after W1_NEXT."""
+    rows = [(f"EMP_{i:04d}", "2026-01-01") for i in range(1, 21)] + [("EMP_0021", W1_GAP)]
+    df = spark.createDataFrame(rows, "emp_id string, start string").selectExpr(
+        "emp_id", "DATE(start) AS valid_from", "DATE'9999-12-31' AS valid_to"
+    )
+    write_full_load(df, join_path(str(root), "silver", "silver_employees_scd2"))
+
+
 @pytest.fixture
 def lakehouse(spark, tmp_path: Path) -> Path:
     root = tmp_path / "lakehouse"
     _questions(spark, root)
+    _employees(spark, root)
     _surveys(spark, root, W1, BATCH)
     return root
 
@@ -270,6 +281,7 @@ def test_audit_checks(spark, lakehouse: Path) -> None:
         "survey_wave_contiguous",
         "cross_batch_duplicate_survey_id",
         "one_response_per_emp_per_wave",
+        "unknown_emp_id",
     ):
         assert checks[("silver_survey_responses", name)].status == "PASS"
 
@@ -287,6 +299,46 @@ def test_resubmission_on_another_day_is_flagged(spark, lakehouse: Path) -> None:
     repeat = checks[("silver_survey_responses", "one_response_per_emp_per_wave")]
     assert (cross.status, cross.failed_count) == ("WARN", 1)
     assert (repeat.status, repeat.failed_count) == ("WARN", 2)
+
+
+def test_unknown_employee_and_bad_survey_ids_are_quarantined(spark, lakehouse: Path) -> None:
+    day = W1_NEXT
+    rows = [
+        survey(16, 9, answers(9), day=day),
+        survey(99, 9, answers(9), day=day),  # no such employee
+        survey(99, 9, answers(9), day=day),  # duplicate copy: not counted twice in the WARN
+        survey(21, 9, answers(9), day=day),  # employee exists, but only from the next day
+        survey(17, 9, answers(9), sid="SRV-2026-1-0017"),  # not SRV-<yyyymmdd>-...
+        survey(18, 9, answers(9), sid="SRV-20261399-1-0018"),  # not a calendar date
+    ]
+    _surveys(spark, lakehouse, day, rows)
+    counts = _run(spark, lakehouse, day)
+    assert (counts["responses"], counts["answers"]) == (1, 10)  # only EMP_0016
+
+    q = _load(spark, lakehouse, "silver_quarantine", "survey_responses").collect()
+    assert sorted((r.emp_id, tuple(r.dq_reasons)) for r in q) == [
+        ("EMP_0017", ("invalid_survey_id",)),
+        ("EMP_0018", ("invalid_survey_date",)),
+        ("EMP_0021", ("unknown_emp_id",)),
+        ("EMP_0099", ("duplicate_survey_id", "unknown_emp_id")),
+        ("EMP_0099", ("unknown_emp_id",)),
+    ]
+    # Their answers can't be trusted either.
+    answers_q = _load(spark, lakehouse, "silver_quarantine", "survey_answers").collect()
+    assert Counter((r.emp_id, tuple(r.dq_reasons)) for r in answers_q) == {
+        ("EMP_0017", ("invalid_parent_survey_id", "invalid_parent_response")): 10,
+        ("EMP_0018", ("invalid_parent_response",)): 10,
+        ("EMP_0021", ("invalid_parent_response",)): 10,
+        ("EMP_0099", ("invalid_parent_response",)): 10,
+    }
+    warn = _audit(spark, lakehouse, day)[("silver_survey_responses", "unknown_emp_id")]
+    assert (warn.status, warn.failed_count, warn.total_count) == ("WARN", 2, 5)
+
+
+def test_missing_scd2_table_fails_clearly(spark, lakehouse: Path) -> None:
+    shutil.rmtree(lakehouse / "silver" / "silver_employees_scd2")
+    with pytest.raises(FileNotFoundError, match="transform_employees_scd2"):
+        _run(spark, lakehouse, W1)
 
 
 def test_broken_question_catalog_fails_the_gate(spark, lakehouse: Path) -> None:
