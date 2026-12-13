@@ -536,21 +536,23 @@ def run(
                 raw_count,
                 check_name="duplicate_rate",
                 max_ratio=DUPLICATE_RATE_MAX,
-                table_name="survey_responses",
+                table_name=RESPONSES_TABLE,
                 **common,
             ),
+            # All quarantined rows / batch rows (team definition, architecture §6); duplicate
+            # copies also get their own `duplicate_rate` check above.
             check_quarantine_ratio(
                 response_count,
-                resp_invalid,
+                resp_quarantine_count,
                 max_ratio=QUARANTINE_RATIO_MAX,
-                table_name="survey_responses",
+                table_name=RESPONSES_TABLE,
                 **common,
             ),
             check_quarantine_ratio(
                 answer_count,
                 ans_quarantine_count,
                 max_ratio=QUARANTINE_RATIO_MAX,
-                table_name="survey_answers",
+                table_name=ANSWERS_TABLE,
                 **common,
             ),
             check_rate(

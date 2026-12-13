@@ -257,7 +257,12 @@ def test_audit_checks(spark, lakehouse: Path) -> None:
         r = checks[(table, name)]
         return r.status, r.failed_count, r.total_count
 
-    assert got("survey_responses", "duplicate_rate") == ("WARN", 2, 17)
+    # One table name per table for every check, so the DQ dashboard shows a single row each.
+    assert {t for t, _ in checks} == {"silver_survey_responses", "silver_survey_answers"}
+    assert got("silver_survey_responses", "duplicate_rate") == ("WARN", 2, 17)
+    # All quarantined rows (8 rule violations + 2 duplicate copies) / all 17 Bronze rows.
+    assert got("silver_survey_responses", "quarantine_ratio") == ("WARN", 10, 17)
+    assert got("silver_survey_answers", "quarantine_ratio") == ("WARN", 37, 130)
     assert got("silver_survey_answers", "missing_written_comments") == ("PASS", 2, 130)
     assert got("silver_survey_responses", "enps_matches_q01") == ("WARN", 1, 12)  # EMP_0010
     assert got("silver_survey_responses", "answer_count_matches_catalog") == ("WARN", 2, 7)

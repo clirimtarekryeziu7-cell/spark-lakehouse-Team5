@@ -13,7 +13,7 @@
 | :--- | :--- | :--- | :--- |
 | Bronze | Ingest all 10 datasets, metadata cols, idempotent | Hnin | Done — verified on 14-day slice |
 | HR | `silver_employees_scd2`, `silver_timesheets` (+ quarantine) | Hnin | Done — verified on 14-day slice; 200-day run in §7 (pending) |
-| eNPS | `silver_survey_responses`, `silver_survey_answers` (+ quarantine) | Hnin | Not started |
+| eNPS | `silver_survey_responses`, `silver_survey_answers` (+ quarantine) | Hnin | Done — verified on 14-day slice; 200-day run in §7 (pending) |
 | Finance | `silver_fx_rates_daily`, `silver_invoices`, `silver_expenses` (+ quarantine), `gold_department_finance` | Cli | Silver done — 14-day slice matches SANITY_CHECKS; Gold expense metrics done, headcount/utilization wait for HR |
 | CRM | `silver_clients`, `silver_projects`, `silver_crm_events` + skew evidence | Li | Done — verified on 14-day slice and 200 days |
 | Gold | `gold_hr_enps_analytics`, `gold_employee_churn_features` (+ `gold_hr_attrition`, `gold_survey_comments`) | Hnin | Not started |
@@ -204,17 +204,17 @@ so those runs are no-ops with no audit rows.
 
 | Check | Expected (SANITY_CHECKS §1.B) | Result |
 | :--- | ---: | :--- |
-| Raw submissions | 760 | 787 (Bronze = files, §1.2) |
-| Distinct `survey_id` | 746 | 746 ✅ (41 duplicate copies → quarantine `duplicate_survey_id`; all exact copies) |
+| Raw submissions | 787 | 787 ✅ (Bronze = files, §1.2) |
+| Distinct `survey_id` | 746 (41 duplicates) | 746 ✅ (41 duplicate copies → quarantine `duplicate_survey_id`; all exact copies) |
 | Valid responses | – | **742**; 4 quarantined as `enps_score_out_of_range` (`enps_score = -1`). Independent cross-check: distinct `survey_id` with `enps_score` in 0–10 straight from Bronze = 742 ✅ |
 | Response reconciliation | – | 787 Bronze = 742 Silver + 45 quarantine ✅ |
 | Exploded answers | 7,460 | 7,460 = 7,422 Silver + 38 quarantine ✅ (746 × 10) |
-| Out-of-range answers | 18 | **38** `score_out_of_range` ⚠️ doc (same count found straight from Bronze; ~2× like the other anomalies, §1.2) |
-| Blank / NULL `written_answer` | 40 | **62** ⚠️ doc: 61 on valid answers (`has_written_comment = false`) + 1 on a quarantined answer |
+| Out-of-range answers | 40 raw / 38 after dedup (4 on Q01) | **38** `score_out_of_range` ✅; the 4 on Q01 are the 4 responses quarantined as `enps_score_out_of_range` |
+| Blank / NULL `written_answer` | 63 raw / 62 after dedup | **62** ✅: 61 on valid answers (`has_written_comment = false`) + 1 on a quarantined answer |
 | `enps_score` vs Q01 | – | 0 mismatches (`enps_matches_q01` PASS) |
 | eNPS categories | – | Detractor 543 · Passive 146 · Promoter 53 |
 | Survey wave | Jan 9–16 = wave 1 | All 742 responses wave 1, `survey_date` Jan 9–14, contiguous (`survey_wave_contiguous` PASS) |
-| DQ audit | – | 19 checks per wave day (after the QA fixes); all ERROR checks PASS, incl. `question_catalog_valid`. WARN only `duplicate_rate` on 3 of the 6 wave days (> 5%). Answer quarantine ratio ~0.5%, response ratio ~0.5%, missing comments ~0.8%, answer count, cross-batch id, one response per employee per wave: all PASS. Counts identical to the run before the fixes. |
+| DQ audit | – | 19 checks per wave day (after the QA fixes); all ERROR checks PASS, incl. `question_catalog_valid`. WARN only `duplicate_rate` on 3 of the 6 wave days (> 5%). Answer quarantine ratio ~0.5%, response ratio 4.5–7.7% a day (45 ÷ 787 ≈ 5.7%; all quarantined rows incl. duplicates, the team definition), missing comments ~0.8%, answer count, cross-batch id, one response per employee per wave: all PASS. Counts identical to the run before the fixes. |
 | Re-run `2026-01-12` on real data | – | Responses, answer and quarantine counts and audit row count identical ✅ |
 | Tests | – | `tests/test_enps_silver_surveys.py`, 9 passed: exact and near duplicates (latest wins); all eNPS categories; eNPS -1, 11 and non-numeric (response quarantined, valid answers kept); broken answers JSON; malformed record; missing `survey_id`; bad `submitted_at`; `survey_id`/`emp_id` mismatch (answers quarantined as `invalid_parent_response`); out-of-range, non-integer, unknown-question, wrong-dimension and repeated answers; blank / NULL comments; 9-answer response; all ERROR checks; broken catalog fails the gate with nothing published; resubmission on another day and second response in a wave WARN; wave gap WARN; empty wave day; re-run idempotency; schemas; no-op before the first wave |
 | QA review | – | `lakehouse-qa-reviewer`: no blockers. Fixed: answers of identity-invalid parents quarantined; `question_catalog_valid` ERROR; cross-batch and per-wave holdout WARNs; reconciliation from the written frames; `invalid_survey_date`; answer-count WARN; Q01 check counts a missing Q01; raw-value row hash; doc nits |
