@@ -132,10 +132,24 @@ def _surveys(spark, root: Path, day: str, rows: list[tuple]) -> None:
 
 
 def _employees(spark, root: Path) -> None:
-    """EMP_0001..EMP_0020 exist from the start; EMP_0021 is only hired after W1_NEXT."""
-    rows = [(f"EMP_{i:04d}", "2026-01-01") for i in range(1, 21)] + [("EMP_0021", W1_GAP)]
-    df = spark.createDataFrame(rows, "emp_id string, start string").selectExpr(
-        "emp_id", "DATE(start) AS valid_from", "DATE'9999-12-31' AS valid_to"
+    """EMP_0001..EMP_0020 exist from the start; EMP_0021 is only hired after W1_NEXT.
+
+    EMP_0019 left on W1_NEXT, but only the later version says so (backdated termination).
+    """
+    end = "9999-12-31"
+    rows = [(f"EMP_{i:04d}", "2026-01-01", end, None) for i in range(1, 21) if i != 19]
+    rows += [
+        ("EMP_0019", "2026-01-01", W1_NEXT, None),
+        ("EMP_0019", W1_GAP, end, W1_NEXT),
+        ("EMP_0021", W1_GAP, end, None),
+    ]
+    df = spark.createDataFrame(
+        rows, "emp_id string, start string, end string, left_on string"
+    ).selectExpr(
+        "emp_id",
+        "DATE(start) AS valid_from",
+        "DATE(end) AS valid_to",
+        "DATE(left_on) AS termination_date",
     )
     write_full_load(df, join_path(str(root), "silver", "silver_employees_scd2"))
 
@@ -239,6 +253,8 @@ def test_answers_explode_bounds_and_parent_rules(spark, lakehouse: Path) -> None
     assert (s3["Q05"].written_answer, s3["Q05"].has_written_comment) == (None, False)
     assert (s3["Q06"].written_answer, s3["Q06"].has_written_comment) == (None, False)
     assert s3["Q02"].has_written_comment is True
+    # Every answer carries its survey date, also when the response itself is quarantined.
+    assert {r.survey_date.isoformat() for r in valid.collect()} == {W1}
     assert (s3["Q02"].scale_min, s3["Q02"].scale_max, s3["Q02"].dimension) == (
         1,
         5,
@@ -282,6 +298,8 @@ def test_audit_checks(spark, lakehouse: Path) -> None:
         "cross_batch_duplicate_survey_id",
         "one_response_per_emp_per_wave",
         "unknown_emp_id",
+        "survey_date_matches_batch",
+        "post_termination_survey",
     ):
         assert checks[("silver_survey_responses", name)].status == "PASS"
 
@@ -335,6 +353,28 @@ def test_unknown_employee_and_bad_survey_ids_are_quarantined(spark, lakehouse: P
     assert (warn.status, warn.failed_count, warn.total_count) == ("WARN", 2, 5)
 
 
+def test_date_mismatch_and_post_termination_warn_but_stay(spark, lakehouse: Path) -> None:
+    # The day before the termination is fine, and two employee versions don't multiply the row.
+    _surveys(spark, lakehouse, W1, [survey(19, 9, answers(9))])
+    assert _run(spark, lakehouse, W1)["responses"] == 1
+    checks = _audit(spark, lakehouse, W1)
+    assert checks[("silver_survey_responses", "post_termination_survey")].status == "PASS"
+
+    rows = [
+        survey(19, 9, answers(9), day=W1_NEXT),  # on the termination date, known only later
+        survey(16, 9, answers(9), day=W1),  # dated the day before, delivered today
+        survey(16, 9, answers(9), day=W1),  # duplicate copy: not counted twice
+    ]
+    _surveys(spark, lakehouse, W1_NEXT, rows)
+    assert _run(spark, lakehouse, W1_NEXT)["responses"] == 2  # both are kept
+    checks = _audit(spark, lakehouse, W1_NEXT)
+    for name in ("survey_date_matches_batch", "post_termination_survey"):
+        r = checks[("silver_survey_responses", name)]
+        assert (r.status, r.failed_count, r.total_count) == ("WARN", 1, 2)
+    late = _load(spark, lakehouse, "silver", "silver_survey_answers").filter("emp_id = 'EMP_0016'")
+    assert {(str(r.survey_date), str(r._batch_date)) for r in late.collect()} == {(W1, W1_NEXT)}
+
+
 def test_missing_scd2_table_fails_clearly(spark, lakehouse: Path) -> None:
     shutil.rmtree(lakehouse / "silver" / "silver_employees_scd2")
     with pytest.raises(FileNotFoundError, match="transform_employees_scd2"):
@@ -347,6 +387,17 @@ def test_broken_question_catalog_fails_the_gate(spark, lakehouse: Path) -> None:
         _run(spark, lakehouse, W1)
     answers_path = join_path(str(lakehouse), "silver", "silver_survey_answers")
     assert not Path(answers_path).exists()  # nothing published
+
+
+def test_empty_question_catalog_fails_the_gate(spark, lakehouse: Path) -> None:
+    _run(spark, lakehouse, W1)
+    empty = spark.createDataFrame([], SURVEY_QUESTIONS_RAW_SCHEMA)
+    path = join_path(str(lakehouse), "bronze", "survey_questions")
+    write_full_load(add_bronze_metadata(empty, W1), path)
+    with pytest.raises(DQGateFailedError, match="question_catalog_valid"):
+        _run(spark, lakehouse, W1)
+    # The answers published before are still there.
+    assert _load(spark, lakehouse, "silver", "silver_survey_answers").count() == 93
 
 
 def test_wave_gap_and_non_wave_day(spark, lakehouse: Path) -> None:
