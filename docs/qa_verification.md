@@ -14,11 +14,11 @@
 | Bronze | Ingest all 10 datasets, metadata cols, idempotent | Hnin | Done — verified on 14-day slice |
 | HR | `silver_employees_scd2`, `silver_timesheets` (+ quarantine) | Hnin | Not started |
 | eNPS | `silver_survey_responses`, `silver_survey_answers` (+ quarantine) | Hnin | Not started |
-| Finance | `silver_fx_rates_daily`, `silver_invoices`, `silver_expenses` | Cli | |
+| Finance | `silver_fx_rates_daily`, `silver_invoices`, `silver_expenses` (+ quarantine), `gold_department_finance` | Cli | Silver done — 14-day slice matches SANITY_CHECKS; Gold expense metrics done, headcount/utilization wait for HR |
 | CRM | `silver_clients`, `silver_projects`, `silver_crm_events` + skew evidence | Li | Done — verified on 14-day slice and 200 days |
 | Gold | `gold_hr_enps_analytics`, `gold_employee_churn_features` (+ `gold_hr_attrition`, `gold_survey_comments`) | Hnin | Not started |
 | Gold | `gold_project_profitability` | _TBD_ | |
-| Gold | `gold_department_finance` | _TBD_ | |
+| Gold | `gold_department_finance` | Cli | Expense metrics done; headcount & billable utilization need HR Silver |
 | Gold | `gold_client_engagement` | _TBD_ | |
 | DQ | DQ gate tasks (`dq_bronze_gate`, `dq_silver_gate`, `dq_gold_gate`) wiring | _TBD_ | |
 | Orchestration | DAG wiring, backfill idempotency | _TBD_ | |
@@ -144,7 +144,62 @@ _Not started._ To record: cross-day `ts_id` duplicate check result, 14-day valid
 _Not started._ To record: 746 responses, 18 quarantined answers, 40 blank comments, survey wave windows.
 
 ## 4. Finance (Cli)
-_Owner to fill._
+
+Measured 2026-12-12 on the real 14-day landing slice (`2026-01-01` – `2026-01-14`) by running the job
+logic (`split_fx_batch` / `build_fx_rates_daily`, `build_expenses`, `build_invoices`,
+`build_department_finance`) day by day in local PySpark, with `projects.csv` standing in for
+`silver_projects` (CRM reports 800 / 0 quarantined for it). Not yet re-run through `spark-submit` on
+the Docker cluster.
+
+| Check | Expected (SANITY_CHECKS) | Result |
+| :--- | ---: | :---: |
+| `silver_fx_rates_daily` rows / NULL rates | 84 / 0 | 84 / 0 ✅ |
+| FX rows forward-filled (4 weekend days × 6 pairs) | 24 | 24 ✅ |
+| `silver_expenses` rows (distinct `exp_id`) | 6,552 | 6,552 ✅ |
+| Expense duplicates quarantined (`duplicate_exp_id`) | 639 | 639 ✅ |
+| `silver_invoices` rows / orphans quarantined | 4,402 / 43 | 4,402 / 43 ✅ |
+| Credit notes kept / open invoices kept | 450 / 1,335 | 450 / 1,335 ✅ |
+| NULL `amount_eur` or `issued_date` in Silver | 0 | 0 ✅ |
+| `gold_department_finance` rows / `SUM(expense_count)` | – / 6,552 | 42 / 6,552 ✅ |
+
+Unit tests: `tests/test_silver_fx_rates.py`, `tests/test_silver_finance.py` (one behaviour per test,
+plus same-`batch_date` re-run tests and a gate test: a missing FX rate stops the job before Silver
+is written).
+
+### 4.1 200-day checks (`2026-01-01` – `2026-07-19`, all landing files)
+
+| Check | Expected | Result |
+| :--- | ---: | :---: |
+| `silver_fx_rates_daily` rows over 200 days (job logic run per day) | 1,200 | 1,200 ✅ |
+| NULL rates / days missing one of the 6 pairs / weekdays forward-filled | 0 / 0 / 0 | 0 / 0 / 0 ✅ |
+| FX source rows (142 weekday files) / unusable rates | 852 / – | 852 / 0 |
+| `exp_id` or `inv_id` appearing in more than one daily file | – | 0 / 0 (dedup per batch is enough) |
+| `expense_date` / `issued_at` not equal to the batch date | – | 0 / 0 (every document has an FX row for its date) |
+| Expense dates not ISO; invoice dates in a third format | – | 0 / 0 |
+| Expense categories / departments seen | 7 / 6 | 7 / 6 (all valid) |
+| Raw expenses → distinct `exp_id`; invoices; orphans; credit notes | 101,491; 62,480 | 101,491 → 92,264; 62,480; 648; 6,250 |
+
+The FX rows come from the job code; the other rows are read straight from the landing files.
+
+### 4.2 Docker run on Delta (14-day slice, measured 2026-12-12)
+
+On the local Docker stack with the real Bronze Delta tables (`lakehouse/`), one driver inside the
+`spark-master` container (`python3`, `SPARK_MASTER_URL=local[2]`) called each job's `run()` in DAG
+order: `transform_clients` and `transform_projects` once, then for each day `2026-01-01` –
+`2026-01-14` `transform_fx_rates` and `transform_invoices_expenses`, then a re-run of `2026-01-05`,
+then `build_department_finance`.
+
+| Check | Expected | Result |
+| :--- | ---: | :---: |
+| `silver_fx_rates_daily` / `silver_expenses` / `silver_invoices` rows | 84 / 6,552 / 4,402 | 84 / 6,552 / 4,402 ✅ |
+| Quarantine `fx_rates` / `expenses` / `invoices` | 0 / 639 / 43 | 0 / 639 / 43 ✅ |
+| Row counts after re-running `2026-01-05` | unchanged | unchanged ✅ |
+| `gold_department_finance` rows | 42 | 42 ✅ |
+| Finance rows in `dq_audit_results` (9 FX, 9 expenses, 11 invoices checks a day; 8 Gold) | 414 | 414 ✅ |
+| Audit status | no FAIL | all PASS except `orphan_project_id` WARN on 13 days (1 day had no orphan) ✅ |
+
+Not yet run: the Airflow DAG end to end (the CRM `transform_projects` task still has to be wired
+before `transform_invoices_expenses`), and the 200-day backfill on Delta.
 
 ## 5. CRM (Li)
 

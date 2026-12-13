@@ -1,29 +1,25 @@
-"""Silver transformation & quarantine skeleton for `silver_invoices` and `silver_expenses`.
+"""Silver Finance entry point: builds `silver_expenses`, then `silver_invoices`, for one batch date.
 
-TODO (Student Deliverable):
-1. `silver_invoices`:
-   - Parse both ISO (`YYYY-MM-DD`) and European (`DD.MM.YYYY`) date strings in
-     `issued_at` and `paid_at` into canonical `DATE` columns (`issued_date`, `paid_date`).
-   - Quarantine orphan `project_id` references (`PRJ_ORPHAN_*`) via `left_anti`
-     against `silver_projects` into `silver_quarantine/invoices`.
-   - Retain negative amounts as valid credit notes (`is_credit_note: boolean`,
-     `net_amount_eur`) and retain unpaid invoices (`paid_date IS NULL`).
-   - Join with `silver_fx_rates_daily` to compute `amount_eur` (EUR rate = 1.0).
-2. `silver_expenses`:
-   - Deduplicate exact & near-duplicates by `exp_id` deterministically.
-   - Join with `silver_fx_rates_daily` to compute `amount_eur`.
-3. Enforce hard DQ check: zero `NULL` EUR amounts after FX conversion.
+The logic lives in two modules:
+- `transform_expenses.py`: deterministic dedup by `exp_id`, EUR conversion, quarantine.
+- `transform_invoices.py`: ISO and `DD.MM.YYYY` dates, credit notes, `left_anti` check against
+  `silver_projects`, EUR conversion, quarantine.
+Both run the hard DQ check "zero NULL EUR amounts" and the gate before writing Silver.
 
+Both jobs always run (a failure in one does not skip the other), then the task fails if either
+failed. Expenses run first because they do not need `silver_projects`.
 Reference: `docs/STUDENT_ASSIGNMENT.md` (Sections 3.4, 3.5, 4.2.B.4-5) and `docs/SANITY_CHECKS.md`.
 """
 
 from __future__ import annotations
 
 import argparse
+import uuid
 
 from pyspark.sql import SparkSession
 
 from spark_jobs.common.spark_session import get_spark_session
+from spark_jobs.silver import transform_expenses, transform_invoices
 
 
 def run(
@@ -32,8 +28,18 @@ def run(
     lakehouse_root: str | None = None,
     run_id: str | None = None,
 ) -> None:
-    """TODO: Build `silver/silver_invoices` and `silver/silver_expenses`."""
-    raise NotImplementedError("TODO: Implement Silver invoices and expenses transformations.")
+    """Build `silver/silver_expenses` and `silver/silver_invoices` for `batch_date`."""
+    run_id = run_id or str(uuid.uuid4())
+    # Run both even if the first fails, so one table's gate does not hold back the other;
+    # then fail the task if either failed.
+    errors: list[Exception] = []
+    for job in (transform_expenses, transform_invoices):
+        try:
+            job.run(spark, batch_date, lakehouse_root, run_id)
+        except Exception as exc:  # re-raised below
+            errors.append(exc)
+    if errors:
+        raise errors[0]
 
 
 def parse_args() -> argparse.Namespace:
@@ -47,6 +53,7 @@ def parse_args() -> argparse.Namespace:
 if __name__ == "__main__":
     args = parse_args()
     spark = get_spark_session("silver-transform-invoices-expenses")
+    spark.sparkContext.setLogLevel("WARN")
     try:
         run(spark, args.batch_date, args.lakehouse_root, args.run_id)
     finally:
