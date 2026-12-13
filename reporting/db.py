@@ -61,3 +61,24 @@ def read_delta_table(relative_path: str, limit: int | None = None) -> pd.DataFra
         query += f" LIMIT {int(limit)}"
     with _connect_with_delta() as conn:
         return conn.execute(query).df()
+
+
+def query_delta(sql: str, params: list | None = None, **tables: str) -> pd.DataFrame | None:
+    """Run SQL on Delta tables named in `{braces}`; None if any of them is not built yet.
+
+    Only the given names are replaced, so other braces in the SQL (regex, structs) are fine.
+
+    Pass filter values through `params` (`?` in the SQL), never by formatting them in:
+
+        query_delta(
+            "SELECT month, SUM(x) AS x FROM {t} WHERE department = ? GROUP BY month",
+            [department],
+            t="gold/some_table",
+        )
+    """
+    if not all(table_exists(path) for path in tables.values()):
+        return None
+    for name, path in tables.items():
+        sql = sql.replace("{" + name + "}", _delta_scan_sql(resolve_table_path(path)))
+    with _connect_with_delta() as conn:
+        return conn.execute(sql, params or []).df()

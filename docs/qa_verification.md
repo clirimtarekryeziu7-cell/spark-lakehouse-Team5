@@ -17,13 +17,15 @@
 | Finance | `silver_fx_rates_daily`, `silver_invoices`, `silver_expenses` (+ quarantine), `gold_department_finance` | Cli | Silver done — 14-day slice matches SANITY_CHECKS; Gold expense metrics done, headcount/utilization wait for HR |
 | CRM | `silver_clients`, `silver_projects`, `silver_crm_events` + skew evidence | Li | Done — verified on 14-day slice and 200 days |
 | Gold | `gold_hr_enps_analytics`, `gold_employee_churn_features` (+ `gold_hr_attrition`, `gold_survey_comments`) | Hnin | Not started |
-| Gold | `gold_project_profitability` | _TBD_ | |
+| Gold | `gold_project_profitability` | Cli | |
 | Gold | `gold_department_finance` | Cli | Expense metrics done; headcount & billable utilization need HR Silver |
-| Gold | `gold_client_engagement` | _TBD_ | |
+| Gold | `gold_client_engagement` | Li | |
 | DQ | DQ gate tasks (`dq_bronze_gate`, `dq_silver_gate`, `dq_gold_gate`) wiring | _TBD_ | |
 | Orchestration | DAG wiring, backfill idempotency | _TBD_ | |
 | Reporting | View 2 (HR, Attrition & eNPS) | Hnin | Not started |
-| Reporting | Views 1, 3, 4 | _TBD_ | |
+| Reporting | View 4 (Pipeline & Data Quality) | Hnin | Not started |
+| Reporting | View 1 (Finance & Project Profitability) | Cli | |
+| Reporting | View 3 (CRM Client Engagement) | Li | |
 | Docs | `architecture.md` §1 diagram & §7, README | _TBD_ | |
 | Bonus | Churn model (ROC-AUC + feature importance) | Hnin | Not started |
 
