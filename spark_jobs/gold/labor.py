@@ -6,7 +6,7 @@
   emp.valid_to`. Each timesheet gets the `hourly_rate_eur` and `department` of the version valid on
   its `work_date`, so a rate or department change only affects work done after it.
 - `department_capacity`: headcount and available hours per `(department, year_month)`, from the
-  SCD2 versions where the employee is active.
+  SCD2 versions where the employee is active, up to `data_through(timesheets)`.
 """
 
 from __future__ import annotations
@@ -67,6 +67,18 @@ def join_problems(costed: DataFrame) -> tuple[int, int, int]:
     return int(row["unmatched"] or 0), int(row["multiple"] or 0), int(row["total"] or 0)
 
 
+def data_through(timesheets: DataFrame):
+    """Last day with HR data: the latest `_batch_date` in `silver_timesheets` (None if empty).
+
+    Capacity is counted up to this day, not up to the run's `batch_date`: billable hours come from
+    all of Silver, so cutting capacity at an older `batch_date` would inflate utilization (and give
+    later months headcount 0) when an old date is re-run. Using `_batch_date` rather than
+    `work_date` also keeps a mistyped future `work_date` from adding capacity for months that have
+    not happened. Same rule as `hr_common.data_through()` for the HR Gold marts.
+    """
+    return timesheets.agg(F.max("_batch_date")).first()[0]
+
+
 def department_capacity(employees: DataFrame, last_day) -> DataFrame:
     """Headcount and available hours per `(department, year_month)`, up to `last_day`.
 
@@ -74,8 +86,10 @@ def department_capacity(employees: DataFrame, last_day) -> DataFrame:
     `LEAST(valid_to, last_day, termination_date − 1)`: the open end `9999-12-31` is cut at
     `last_day`, and nobody is available from their termination date on (the same rule as Silver's
     `post_termination_entry`), even if the inactive snapshot arrived later.
-    - `headcount`: distinct active employees in the department on any day of the month (someone
-      who moved department that month counts in both).
+    - `headcount`: distinct active employees in the department on any day of the month. Someone
+      who moved department that month counts in both, so department headcounts can add up to
+      slightly more than the company total (1,203 vs 1,200 employees in January 2026). The HR
+      view uses headcount on one day (the first survey day) instead.
     - `available_hours`: active employee-weekdays × `STANDARD_DAY_HOURS`. Weekend timesheet hours
       still count as billable, so utilization can go above 100% (`utilization_above_100` WARN).
     """

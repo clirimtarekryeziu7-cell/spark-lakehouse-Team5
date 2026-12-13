@@ -11,12 +11,18 @@ from pyspark.sql import Row
 from dq.framework import DQGateFailedError
 from spark_jobs.common.spark_session import join_path
 from spark_jobs.gold import build_project_profitability as gold
+from spark_jobs.gold.build_department_finance import department_hr_metrics, missing_headcount
 from spark_jobs.gold.build_project_profitability import (
     build_project_profitability,
     build_project_summary,
     quality_checks,
 )
-from spark_jobs.gold.labor import costed_timesheets, department_capacity, join_problems
+from spark_jobs.gold.labor import (
+    costed_timesheets,
+    data_through,
+    department_capacity,
+    join_problems,
+)
 
 OPEN = date(9999, 12, 31)
 BATCH = "2026-02-28"
@@ -342,6 +348,29 @@ def test_capacity_stops_the_day_before_termination(spark):
     )
     [row] = department_capacity(emp, date(2026, 1, 31)).collect()
     assert row["available_hours"] == 3 * 8.0  # Thu 1, Fri 2, Mon 5
+
+
+def test_data_through_is_the_latest_batch_not_a_mistyped_work_date(spark):
+    ts = timesheets(
+        spark,
+        ("T1", "E1", "P1", date(2026, 1, 5), 8.0),
+        ("T2", "E1", "P1", date(2062, 1, 6), 8.0, date(2026, 1, 6)),  # typo in work_date
+    )
+    assert data_through(ts) == date(2026, 1, 6)
+
+
+def test_capacity_cut_too_early_is_caught(spark):
+    emp = one_employee(spark)
+    ts = timesheets(spark, ("T1", "E1", "P1", date(2026, 2, 3), 8.0))
+    costed = costed_timesheets(ts, emp)
+    through = data_through(ts)  # 3 Feb
+
+    right = department_hr_metrics(costed, department_capacity(emp, through))
+    assert missing_headcount(right, through) == 0
+
+    # The old bug: capacity cut at an older batch_date leaves February with hours but no people.
+    too_early = department_hr_metrics(costed, department_capacity(emp, date(2026, 1, 14)))
+    assert missing_headcount(too_early, through) == 1
 
 
 # ---------- the whole job against Delta ----------

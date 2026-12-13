@@ -286,8 +286,11 @@ def _departments(start: str, end: str) -> None:
     )
     st.markdown("#### Headcount and billable utilization")
     st.caption(
-        "Utilization = billable hours ÷ (active employee-weekdays × 8 h). Weekend hours count as "
-        "billable, so a value can pass 100%."
+        "Headcount = employees active in the department on any day of the month, so someone who "
+        "moved department that month counts in both, and the departments can add up to a little "
+        "more than the company total. The HR view counts headcount on one day (the first survey "
+        "day), so the two views can differ slightly. Utilization = billable hours ÷ (active "
+        "employee-weekdays × 8 h); weekend hours count as billable, so a value can pass 100%."
     )
     st.dataframe(
         hr,

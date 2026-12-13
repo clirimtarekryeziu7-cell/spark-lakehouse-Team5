@@ -9,9 +9,9 @@ Metrics:
   `available_hours` (active employee-weekdays × 8) and `billable_utilization_pct` = billable /
   available × 100 (NULL when nothing is available). See `spark_jobs/gold/labor.py`. They are NULL
   for a month with expenses but no HR data.
-Rebuilt from all of Silver and overwritten on every run. Capacity is counted up to the earlier of
-`batch_date` and the last `work_date`, so re-running the same date gives the same table (and a
-mistyped future `work_date` cannot add capacity for months that have not happened).
+Rebuilt from all of Silver and overwritten on every run. Capacity is counted up to the latest
+`_batch_date` in `silver_timesheets` (`labor.data_through`), not the run's `batch_date`, so
+re-running any date gives the same table.
 """
 
 from __future__ import annotations
@@ -27,7 +27,12 @@ from dq.checks import check_rate, row_count_record
 from dq.framework import DQCheckResult, check_not_null, enforce_dq_gate, write_audit_results
 from spark_jobs.common.io import validate_batch_date, write_full_load
 from spark_jobs.common.spark_session import get_lakehouse_root, get_spark_session, join_path
-from spark_jobs.gold.labor import costed_timesheets, department_capacity, join_problems
+from spark_jobs.gold.labor import (
+    costed_timesheets,
+    data_through,
+    department_capacity,
+    join_problems,
+)
 from spark_jobs.silver.finance_common import read_silver_table, unique_key_violations
 from spark_jobs.silver.transform_employees_scd2 import TABLE_NAME as EMPLOYEES_SILVER
 from spark_jobs.silver.transform_expenses import EXPENSES_SILVER
@@ -91,10 +96,9 @@ def run(
     timesheets = read_silver_table(spark, root, TIMESHEETS_SILVER)
     employees = read_silver_table(spark, root, EMPLOYEES_SILVER)
 
-    # Capacity runs up to the last day with timesheets, never past batch_date (the open SCD2 end
-    # is 9999-12-31).
-    as_of = date.fromisoformat(batch_date)
-    last_day = min(timesheets.agg(F.max("work_date")).first()[0] or as_of, as_of)
+    # Capacity runs up to the last day of HR data, whatever date is being re-run (the open SCD2
+    # end is 9999-12-31). Before any timesheet exists, there is nothing to count against.
+    last_day = data_through(timesheets) or date.fromisoformat(batch_date)
     costed = costed_timesheets(timesheets, employees).cache()
     hr_metrics = department_hr_metrics(costed, department_capacity(employees, last_day)).cache()
     out = build_department_finance(expenses, hr_metrics).cache()
@@ -109,7 +113,7 @@ def run(
         *[check_not_null(out, column, **info) for column in [*GRAIN, "total_expense_eur"]],
         _result("unique_grain", unique_key_violations(out, *GRAIN), rows, **info),
         _result("expense_reconciliation", abs(reconciled), expenses.count(), **info),
-        *_hr_checks(costed, hr_metrics, timesheets, out, info),
+        *_hr_checks(costed, hr_metrics, timesheets, out, last_day, info),
     ]
     write_audit_results(spark, results, join_path(root, "dq", "dq_audit_results"))
     enforce_dq_gate(results)  # before the write: a failed gate leaves the mart as it was
@@ -121,10 +125,31 @@ def run(
     return {"rows": rows}
 
 
+def missing_headcount(hr_metrics: DataFrame, last_day) -> int:
+    """Department-months up to `last_day` with billable hours but headcount 0.
+
+    Everyone with a valid timesheet is active in that department on that day, so this can only
+    happen if capacity was cut too early. Later months (a mistyped future `work_date`) are left
+    to Silver.
+    """
+    last_month = F.date_format(F.lit(last_day).cast("date"), "yyyy-MM")
+    return hr_metrics.where(
+        (F.col("year_month") <= last_month)
+        & (F.col("billable_hours") > 0)
+        & (F.col("headcount") == 0)
+    ).count()
+
+
 def _hr_checks(
-    costed: DataFrame, hr_metrics: DataFrame, timesheets: DataFrame, out: DataFrame, info: dict
+    costed: DataFrame,
+    hr_metrics: DataFrame,
+    timesheets: DataFrame,
+    out: DataFrame,
+    last_day,
+    info: dict,
 ):
-    """Every timesheet has exactly one SCD2 version, and its hours all reach a department.
+    """Every timesheet has exactly one SCD2 version, its hours all reach a department, and no
+    department-month with billable hours lacks capacity (all ERROR).
 
     WARN: department-months with HR data but no expense row (the mart's grain comes from
     expenses, so their headcount/hours are not in it), and utilization over 100%.
@@ -139,6 +164,13 @@ def _hr_checks(
             multiple, ts_total, check_name="pit_join_overlapping_versions", severity="ERROR", **info
         ),
         _result("hours_reconciliation", hours_off, 1, **info),
+        check_rate(
+            missing_headcount(hr_metrics, last_day),
+            hr_metrics.count(),
+            check_name="headcount_missing",
+            severity="ERROR",
+            **info,
+        ),
         check_rate(
             hr_metrics.join(out, ["department", "year_month"], "left_anti").count(),
             hr_metrics.count(),
