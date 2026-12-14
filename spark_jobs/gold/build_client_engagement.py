@@ -11,9 +11,10 @@ Metrics:
 - `rate_limited_count`: `api_call` events answered with HTTP 429.
 - `critical_ticket_count`: `support_ticket` events with `severity` = `critical`.
 - `pipeline_arr_delta_eur`: open pipeline. An opportunity, `(client_id, opportunity_id)`, appears in
-  many `contract_renewal` events as it moves through the stages, so only its latest event counts,
-  and only while that stage is open (discovery, proposal, negotiation). The value sits on the date
-  of that latest event and can move when a newer event arrives.
+  many `contract_renewal` events. Repeated events carry a new amount for the same opportunity, so
+  only its latest event counts, as its current value, and only if its stage is open (discovery,
+  proposal, negotiation). The value sits on the date of that latest event and can move when a newer
+  event arrives.
 
 Rebuilt from all of silver_crm_events and overwritten on every run, so re-running any date gives
 the same table.

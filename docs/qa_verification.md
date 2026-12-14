@@ -490,7 +490,7 @@ Run with `spark-submit` in local mode on copies of the Silver events. Expected v
 
 Adding up every open-stage event instead would give 150,735,658.85 EUR (14 days) and 2,211,549,152.14 EUR (200
 days), because an opportunity is counted once per event. Over the 200 days, 60,453 renewal events belong to 32,556
-`(client_id, opportunity_id)` pairs, and no pair leaves `closed_won` again.
+`(client_id, opportunity_id)` pairs, and no pair ever has more than one stage (only the amount differs).
 
 Tests: `tests/test_gold_client_engagement.py`, 4 passed: metrics per grain, re-run and audit rows, and a failed gate
 (empty source, NULL `client_id`) that leaves the published table unchanged.
