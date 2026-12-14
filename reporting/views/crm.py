@@ -136,7 +136,7 @@ def render() -> None:
                 LIMIT 10""",
             params,
         )
-        st.dataframe(top_clients, hide_index=True, use_container_width=True)
+        st.dataframe(top_clients, hide_index=True, width="stretch")
 
     daily = _query(
         f"""SELECT event_date,
