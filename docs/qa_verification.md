@@ -461,11 +461,12 @@ wave-1 employees with `churned_within_quarter = 1`, counted from the landing fil
 | :--- | :--- |
 | Company tiles | eNPS −66.0, 742 respondents, headcount 1,200; the same as `gold_hr_enps_analytics` above |
 | eNPS by department | Engineering −71.1, Finance −67.2, Data −66.4, Consulting −65.5, Sales −59.0, Operations −57.1 |
-| Recomputed with plain SQL | Group eNPS, respondents, driver averages and headcounts for every department × work mode selection, plus the comment counts: 1,232 values, 0 different |
-| Small groups | 20 of the eNPS breakdowns above have hidden groups, all by seniority; no group with fewer than 5 respondents is shown. Two attrition breakdowns (compa-ratio in Finance + Onsite and Operations + Onsite) will also hide groups once somebody has left |
+| Recomputed with plain SQL | Group eNPS, respondents, driver averages and headcounts for every department × work mode selection, plus the comment counts: 1,232 values, 0 different (before the PR #15 review, so including the seniority groups that filters no longer offer) |
+| Small groups | No group has to be hidden on the 14 days. Smallest ones the page offers: seniority 32 respondents, department × work mode 14 respondents and 24 employees, department × compa-ratio 18 employees. To check again after the 200-day run |
 | Attrition | 0 leavers, shown as "not final yet" because the 90 days end on 2026-04-08. The charts and the change since the previous wave were only checked with made-up data; real numbers need the 200-day run |
 | Comments | 8,103 comments with 128 different texts (per question), so identical texts are shown once with a count |
-| Tests | `tests/test_reporting_hr_enps.py`, 14 passed: eNPS and driver averages from counts, hidden small groups, attrition rates, change since the previous wave, filters, text search, empty tables |
+| Tests | `tests/test_reporting_hr_enps.py`, 16 passed: eNPS and driver averages from counts, hidden small groups, no seniority or compa-ratio groups with filters that would reveal them, comment scores with their scale, attrition rates, change since the previous wave, filters, text search, empty tables |
+| PR #15 review (Li) | Fixed: groups of fewer than 5 people could be calculated by comparing filter settings. Every result the page offers was written as an equation and solved for the small groups (14 days): before, 14 seniority groups and 3 compa-ratio groups could be calculated; now 0. The average score of a comment no longer changes with the filters, because two filtered averages gave the score of single comments. Also added: response rate, "so far" while the 90 days are open, attrition groups with headcount when nobody has left, company eNPS next to a filtered result, one scale per comment score |
 | Look | Checked in a browser, light and dark, also with made-up second-wave data |
 
 ### Dashboard view 4: Pipeline & Data Quality Health (Hnin)

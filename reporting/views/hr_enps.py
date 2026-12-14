@@ -7,8 +7,11 @@ Reads only Gold: `gold_hr_enps_analytics` (eNPS, drivers), `gold_hr_attrition` a
   driver averages = sum(average x answers) / sum(answers). Averages are never averaged.
 - Groups of fewer than `MIN_GROUP` people are not shown. If the hidden groups together are still
   that small, the next smallest group is hidden too: otherwise total minus visible groups would
-  give them away. Comparing several filter settings by hand can still narrow a group down; the
-  page is for HR, not a public release.
+  give them away.
+- Filters must not give a hidden group away either (all work modes minus Hybrid minus Remote =
+  Onsite). So seniority is only a group for the whole company, compa-ratio only for all work
+  modes, and comment scores ignore the filters. This relies on no department x work mode being
+  smaller than `MIN_GROUP` (docs/architecture.md §2.3). The page is for HR, not a public release.
 - Attrition follows Gold: people employed on the first survey day who leave within 90 days.
 - Comments were already anonymised in Gold (`build_survey_comments.py`): attributes of small
   groups are NULL there, so those comments only show up without that filter.
@@ -51,6 +54,8 @@ DIMENSIONS = {
     "seniority_level": "Seniority",
     "compa_ratio_bucket": "Compa-ratio (pay vs. peers)",
 }
+# Questions answered from 0 to 10; the others from 1 to 5.
+TEN_POINT = ("Q01", "OVERALL")
 # Dimensions with a natural order. The others are sorted by value.
 ORDER = {
     "seniority_level": ["Junior", "Mid", "Senior", "Lead", "Principal"],
@@ -118,16 +123,17 @@ def attrition_by(cells: pd.DataFrame, dimension: str) -> tuple[pd.DataFrame, pd.
     return _ordered(shown, dimension, "total_rate", ascending=False), hidden
 
 
-def grouped_comments(comments: pd.DataFrame) -> pd.DataFrame:
+def grouped_comments(found: pd.DataFrame, everything: pd.DataFrame) -> pd.DataFrame:
     """Identical texts per question together, the most frequent first.
 
-    No average for texts written fewer than `MIN_GROUP` times: it could be one person's answer.
+    `score` is the average over the whole wave (`everything`), whatever the filters: two filtered
+    averages could be subtracted to get the score of one comment. No average below `MIN_GROUP`.
     """
-    out = comments.groupby(["question_id", "comment_text"], as_index=False).agg(
-        times=("comment_text", "size"), score=("numeric_score", "mean")
-    )
-    out["score"] = out["score"].where(out["times"] >= MIN_GROUP)
-    return out.sort_values(
+    text = ["question_id", "comment_text"]
+    scores = everything.groupby(text)["numeric_score"].agg(["mean", "count"])
+    scores = scores["mean"].where(scores["count"] >= MIN_GROUP).rename("score").reset_index()
+    out = found.groupby(text, as_index=False).agg(times=("comment_text", "size"))
+    return out.merge(scores, on=text, how="left").sort_values(
         ["times", "question_id", "comment_text"], ascending=[False, True, True], ignore_index=True
     )
 
@@ -243,8 +249,14 @@ def _attrition_chart(groups: pd.DataFrame, dimension: str, limit: float) -> go.F
             customdata=groups[[column, "headcount"]],
             hovertemplate="%{y}: %{customdata[0]:,} of %{customdata[1]:,} people (%{x:.1%})",
         )
-    for label, total in zip(labels, groups["total_rate"]):
-        fig.add_annotation(x=total, y=label, text=f"{total:.1%}", showarrow=False, xanchor="left")
+    for label, total, people in zip(labels, groups["total_rate"], groups["headcount"]):
+        fig.add_annotation(
+            x=total,
+            y=label,
+            text=f"<b>{total:.1%}</b> of {people:,}",
+            showarrow=False,
+            xanchor="left",
+        )
     _layout(fig, 90 + 38 * len(groups), barmode="stack", bargap=0.4)
     fig.update_xaxes(tickformat=".0%", range=[0, limit], nticks=5)
     fig.update_yaxes(autorange="reversed", type="category")
@@ -281,7 +293,7 @@ def _tiles(cells: pd.DataFrame, previous: pd.DataFrame) -> None:
         change = round(enps(total).iloc[0] - enps(before).iloc[0], 1)
         # A plain minus: Streamlit reads the sign for the arrow.
         delta = f"{change:+.1f}" if change else "0.0"
-    tiles = st.columns(5)
+    tiles = [*st.columns(3), *st.columns(3)]
     tiles[0].metric(
         "eNPS",
         _signed(enps(total).iloc[0]) if people >= MIN_GROUP else "–",
@@ -296,22 +308,30 @@ def _tiles(cells: pd.DataFrame, previous: pd.DataFrame) -> None:
         help="Employees with a valid eNPS answer in this wave.",
     )
     tiles[2].metric(
+        "Response rate",
+        f"{people / headcount:.0%}" if people >= MIN_GROUP and headcount else "–",
+        help="Respondents ÷ headcount.",
+    )
+    tiles[3].metric(
         "Headcount", f"{headcount:,}", help="Active employees on the first day of the wave."
     )
-    for tile, (column, (name, _)) in zip(tiles[3:], LEAVERS.items()):
+    so_far = "" if cells["attrition_window_complete"].all() else " so far"
+    for tile, (column, (name, _)) in zip(tiles[4:], LEAVERS.items()):
         tile.metric(
-            f"{name} attrition",
+            f"{name} attrition{so_far}",
             f"{total[column].iloc[0] / headcount:.1%}" if headcount >= MIN_GROUP else "–",
             help=f"{name} leavers within 90 days of the first survey day ÷ headcount.",
         )
 
 
-def _enps_section(cells: pd.DataFrame) -> None:
+def _enps_section(cells: pd.DataFrame, filtered: bool) -> None:
     st.markdown("#### eNPS by group")
-    names = ["department", "work_mode", "seniority_level"]
+    names = ["department", "work_mode"] + ([] if filtered else ["seniority_level"])
     dimension = st.radio(
         "Group by", names, format_func=DIMENSIONS.get, horizontal=True, key="hr_enps_by"
     )
+    if filtered:
+        st.caption("Seniority is only available without filters, to protect small groups.")
     shown, hidden = enps_by(cells, dimension)
     if shown.empty:
         st.info(f"No group has at least {MIN_GROUP} respondents for this selection.")
@@ -355,20 +375,22 @@ def _attrition_section(wave: int, department: str, mode: str) -> None:
         )
     if not cells[list(LEAVERS)].to_numpy().sum():
         st.info("Nobody in this selection has left in the days loaded so far.")
-        return
-    results = {d: attrition_by(cells, d) for d in ("department", "work_mode", "compa_ratio_bucket")}
+    dimensions = ["department", "work_mode"] + (["compa_ratio_bucket"] if mode == ALL else [])
+    results = {d: attrition_by(cells, d) for d in dimensions}
     # One scale for the three charts, so that bars can be compared between them.
-    limit = max([shown["total_rate"].max() for shown, _ in results.values() if len(shown)] + [0.01])
-    for column, (dimension, (shown, hidden)) in zip(st.columns(3), results.items()):
+    limit = max([shown["total_rate"].max() for shown, _ in results.values() if len(shown)] + [0.05])
+    for column, (dimension, (shown, hidden)) in zip(st.columns(len(results)), results.items()):
         with column:
             st.markdown(f"**{DIMENSIONS[dimension]}**")
             if not shown.empty:
-                fig = _attrition_chart(shown, dimension, limit * 1.25)
+                fig = _attrition_chart(shown, dimension, limit * 1.6)  # room for the labels
                 st.plotly_chart(fig, key=f"hr_attrition_{dimension}")
             _hidden_note(hidden, dimension)
     st.caption(
         "Compa-ratio = hourly rate ÷ median rate of colleagues in the same department and "
         "seniority, on the first survey day. 1.00 is the median."
+        if mode == ALL
+        else "Compa-ratio is only available for all work modes, to protect small groups."
     )
     with st.expander("Attrition numbers"):
         for dimension, (shown, _) in results.items():
@@ -425,21 +447,27 @@ def _comments_section(wave: int, department: str, mode: str) -> None:
     if found.empty:
         st.info("No comments match these filters.")
         return
-    table = grouped_comments(found)
+    table = grouped_comments(found, everything)
+    scale = table["question_id"].isin(TEN_POINT).map({True: 10, False: 5})
+    table["score"] = [
+        "–" if pd.isna(score) else f"{score:.1f} of {top}"
+        for score, top in zip(table["score"], scale)
+    ]
     table["question_id"] = table["question_id"].map(TOPICS).fillna(table["question_id"])
     st.dataframe(
         table[["times", "question_id", "comment_text", "score"]],
         hide_index=True,
+        row_height=70,  # tall enough that Streamlit wraps long comments
         column_config={
             "times": st.column_config.NumberColumn("Written", format="%d ×", width="small"),
             "question_id": st.column_config.TextColumn("Topic", width="medium"),
             "comment_text": st.column_config.TextColumn("Comment", width="large"),
-            "score": st.column_config.NumberColumn(
+            "score": st.column_config.TextColumn(
                 "Avg. score",
-                format="%.1f",
                 width="small",
-                help="1–5; for Q01 and the overall comment 0–10. Empty for texts written fewer "
-                f"than {MIN_GROUP} times.",
+                help="Average of everyone who wrote this text in the wave, also when filters are "
+                "set. Q02–Q10 go from 1 to 5, Q01 and the overall comment from 0 to 10. No score "
+                f"for texts written fewer than {MIN_GROUP} times.",
             ),
         },
     )
@@ -478,10 +506,12 @@ def render() -> None:
         st.info("No results match these filters.")
         return
     _tiles(cells, _select(everything, wave - 1, department, mode))
-    if not cells["attrition_window_complete"].all():
-        st.caption("Attrition is not final yet, see below.")
-    _enps_section(cells)
     company = everything[everything["survey_wave"] == wave]
-    _driver_section(cells, company, filtered=(department, mode) != (ALL, ALL))
+    filtered = (department, mode) != (ALL, ALL)
+    if filtered and company["respondent_count"].sum() >= MIN_GROUP:
+        total = company[["respondent_count", *CATEGORIES]].sum().to_frame().T
+        st.caption(f"Whole company: eNPS {_signed(enps(total).iloc[0])}.")
+    _enps_section(cells, filtered)
+    _driver_section(cells, company, filtered)
     _attrition_section(wave, department, mode)
     _comments_section(wave, department, mode)

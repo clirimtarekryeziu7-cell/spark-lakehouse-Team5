@@ -146,12 +146,17 @@ def test_attrition_rates_and_bucket_order() -> None:
 
 
 def test_identical_comments_are_counted() -> None:
-    table = hr_enps.grouped_comments(COMMENTS[COMMENTS["survey_wave"] == 1])
+    wave = COMMENTS[COMMENTS["survey_wave"] == 1]
+    table = hr_enps.grouped_comments(wave, wave)
     assert len(table) == 4
     assert table.loc[0, "times"] == 2
     assert table["score"].isna().all()  # written fewer than 5 times
     often = pd.concat([COMMENTS.iloc[:2]] * 3)
-    assert hr_enps.grouped_comments(often)[["times", "score"]].values.tolist() == [[6, 3.0]]
+    table = hr_enps.grouped_comments(often, often)
+    assert table[["times", "score"]].values.tolist() == [[6, 3.0]]
+    # A filter changes the count, not the score: 6 x 3.0 minus 5 x 2.8 would give the last one.
+    table = hr_enps.grouped_comments(often.iloc[1:], often)
+    assert table[["times", "score"]].values.tolist() == [[5, 3.0]]
 
 
 def test_attrition_hides_small_groups() -> None:
@@ -188,14 +193,18 @@ def test_latest_wave_is_shown_first_with_the_change(app: AppTest) -> None:
     assert _tiles(app) == {
         "eNPS": "+80.0",
         "Respondents": "10",
+        "Response rate": "50%",
         "Headcount": "20",
-        "Voluntary attrition": "0.0%",
-        "Involuntary attrition": "0.0%",
+        "Voluntary attrition so far": "0.0%",
+        "Involuntary attrition so far": "0.0%",
     }
     # Wave 1: 7 promoters, 10 detractors of 22 = -13.6.
     assert app.tabs[2].metric[0].delta == "+93.6"
     assert "the 90 days end on 2026-05-20" in _texts(app, "warning")
     assert "Nobody in this selection has left" in _texts(app, "info")
+    # The groups are still shown, with their headcount.
+    assert _table(app, "compa_ratio_bucket")["headcount"].tolist() == [20]
+    assert "Whole company" not in _texts(app, "caption")  # it is the whole company
 
 
 def test_filters(app: AppTest) -> None:
@@ -209,6 +218,7 @@ def test_filters(app: AppTest) -> None:
     app.selectbox(key="hr_department").set_value("Data")
     app.selectbox(key="hr_mode").set_value("Remote").run()
     assert (_tiles(app)["eNPS"], _tiles(app)["Headcount"]) == ("+40.0", "20")
+    assert "Whole company: eNPS −13.6." in _texts(app, "caption")
     assert "2 of 5 comments" in _texts(app, "caption")
     # The Sales comment has no work mode, but cannot be from Data.
     assert "2 comments cannot be matched" in _texts(app, "caption")
@@ -219,10 +229,51 @@ def test_a_small_selection_shows_no_score(app: AppTest) -> None:
     app.selectbox(key="hr_department").set_value("Finance").run()
     tiles = _tiles(app)
     assert (tiles["eNPS"], tiles["Respondents"], tiles["Voluntary attrition"]) == ("–", "< 5", "–")
+    assert tiles["Response rate"] == "–"  # with the headcount it would give the number of people
     assert "No group has at least 5 respondents" in _texts(app, "info")
     # Neither message may depend on whether one of the 4 people left.
     assert "Fewer than 5 people in this selection." in _texts(app, "info")
     assert "has left" not in _texts(app, "info")
+
+
+def _table(app: AppTest, column: str) -> pd.DataFrame | None:
+    """The table of the view that is grouped by `column`, if there is one."""
+    tables = [t.value for t in app.tabs[2].dataframe if column in t.value.columns]
+    return tables[0] if tables else None
+
+
+def test_filters_do_not_reveal_a_hidden_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Finance, Mid, Onsite: 4 detractors. Too small to show, but all work modes minus Hybrid minus
+    # Remote would give them, so the page must not offer those three results. Same for pay groups.
+    modes = {"Hybrid": (4, 3, 3), "Remote": (2, 2, 2), "Onsite": (0, 0, 4)}
+    analytics = [
+        cell("Finance", level, mode, 1, votes, head=sum(votes))
+        for mode, mid in modes.items()
+        for level, votes in {"Mid": mid, "Senior": (5, 5, 5)}.items()
+    ]
+    attrition = [
+        bucket("Finance", mode, name, 1, head, (1, 0))
+        for mode, votes in modes.items()
+        for name, head in {"above_1.10": sum(votes), "below_0.90": 15}.items()
+    ]
+    tables = {hr_enps.ANALYTICS: analytics, hr_enps.ATTRITION: attrition}
+    tables = {path: pd.DataFrame(rows) for path, rows in tables.items()}
+    app = _open(tmp_path, monkeypatch, {**TABLES, **tables})
+
+    app.radio(key="hr_enps_by").set_value("seniority_level").run()
+    assert _table(app, "seniority_level")["respondent_count"].tolist() == [20, 45]
+    assert _table(app, "compa_ratio_bucket")["headcount"].tolist() == [45, 20]
+    for department in ("All", "Finance"):
+        for mode in ("All", *modes):
+            app.selectbox(key="hr_department").set_value(department)
+            app.selectbox(key="hr_mode").set_value(mode).run()
+            _tiles(app)  # no error, although the chosen group is gone
+            filtered = (department, mode) != ("All", "All")
+            assert ("Seniority" in app.radio(key="hr_enps_by").options) == (not filtered)
+            assert not filtered or _table(app, "seniority_level") is None
+            assert (_table(app, "compa_ratio_bucket") is None) == (mode != "All")
 
 
 def _all_tables(app: AppTest) -> str:
@@ -282,6 +333,7 @@ def test_comment_filters(app: AppTest) -> None:
     assert app.tabs[2].dataframe[-1].value["times"].tolist() == [2]
     app.selectbox(key="hr_category").set_value("Promoter").run()
     assert "1 of 5 comments" in _texts(app, "caption")
+    assert app.tabs[2].dataframe[-1].value["score"].tolist() == ["–"]  # written once
     app.selectbox(key="hr_topic").set_value("Q03").run()
     assert "No comments match these filters." in _texts(app, "info")
     assert not app.error
@@ -291,3 +343,16 @@ def test_an_empty_table_is_not_an_error(tmp_path: Path, monkeypatch: pytest.Monk
     app = _open(tmp_path, monkeypatch, {k: v.iloc[:0] for k, v in TABLES.items()})
     assert _tiles(app) == {}
     assert "There are no survey results yet." in _texts(app, "info")
+
+
+def test_comment_scores_keep_their_own_scale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rows = [(1, "Data", "Mid", "Remote", "OVERALL", 9, "Promoter", "Good place")] * 5
+    rows += [(1, "Data", "Mid", "Remote", "Q02", 4, "Promoter", "Good balance")] * 6
+    comments = pd.DataFrame(rows, columns=COMMENTS.columns)
+    app = _open(tmp_path, monkeypatch, {**TABLES, hr_enps.COMMENTS: comments})
+    app.selectbox(key="hr_wave").set_value(1).run()
+    assert not app.error
+    table = app.tabs[2].dataframe[-1].value.set_index("comment_text")
+    assert table["score"].to_dict() == {"Good balance": "4.0 of 5", "Good place": "9.0 of 10"}
