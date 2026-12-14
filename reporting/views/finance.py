@@ -169,10 +169,13 @@ def _margin_tables(projects: pd.DataFrame) -> None:
         "net_revenue_eur": st.column_config.NumberColumn("Net revenue €", format="%,.0f"),
         "labor_cost_eur": st.column_config.NumberColumn("Labour cost €", format="%,.0f"),
         "gross_margin_eur": st.column_config.NumberColumn("Gross margin €", format="%,.0f"),
-        "gross_margin_pct": st.column_config.NumberColumn("Margin %", format="%.1f%%"),
+        "margin_pct_text": st.column_config.TextColumn("Margin %"),
     }
     shown = list(columns)
-    ranked = projects.sort_values("gross_margin_eur", ascending=False)
+    # Shown as text so a blank margin reads "–" rather than "None".
+    ranked = projects.sort_values("gross_margin_eur", ascending=False).assign(
+        margin_pct_text=lambda d: d["gross_margin_pct"].map(_pct)
+    )
     left, right = st.columns(2)
     with left:
         st.caption(f"Top {TOP_N}")
@@ -197,9 +200,10 @@ def _budget_burn(projects: pd.DataFrame) -> None:
     st.markdown("#### Budget burn")
     with_budget = projects.dropna(subset=["budget_utilization_pct"])
     over = int((with_budget["budget_utilization_pct"] > 100).sum())
+    verb = "is" if over == 1 else "are"
     st.caption(
         f"Labour cost in the selected months as % of budget. {over} of {len(with_budget)} "
-        "projects are over 100%."
+        f"projects {verb} over 100%."
     )
     top = with_budget.nlargest(15, "budget_utilization_pct")
     bars = (
