@@ -23,7 +23,17 @@ import argparse
 from pyspark import StorageLevel
 from pyspark.sql import Column, DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
+from pyspark.sql.types import (
+    DateType,
+    DoubleType,
+    IntegerType,
+    StringType,
+    StructField,
+    StructType,
+    TimestampType,
+)
 
+from dq.checks import check_expected_schema
 from dq.framework import check_not_null, enforce_dq_gate, write_audit_results
 from spark_jobs.common.io import (
     BATCH_DATE_COL,
@@ -83,6 +93,24 @@ PAYLOAD_FIELDS = {
 }
 # Read every value as a string first so one badly typed field cannot blank out its neighbours.
 PAYLOAD_SCHEMA = ", ".join(f"{name} string" for name in PAYLOAD_FIELDS)
+_PAYLOAD_TYPES = {"string": StringType(), "int": IntegerType(), "double": DoubleType()}
+SILVER_CRM_EVENTS_SCHEMA = StructType(
+    [
+        StructField("event_id", StringType()),
+        StructField("client_id", StringType()),
+        StructField("event_type", StringType()),
+        StructField("timestamp_raw", StringType()),
+        StructField("event_ts", TimestampType()),
+        StructField("event_date", DateType()),
+        StructField("payload_raw", StringType()),
+        *[StructField(name, _PAYLOAD_TYPES[dtype]) for name, dtype in PAYLOAD_FIELDS.items()],
+        StructField(BATCH_DATE_COL, DateType()),
+        StructField("_ingested_at", TimestampType()),
+        StructField("_source_file", StringType()),
+        StructField("client_name", StringType()),
+        StructField("client_tier", StringType()),
+    ]
+)
 INTEGER_PATTERN = r"^\s*[+-]?\d+\s*$"
 # Helper columns, removed before any table is written.
 BAD_FIELD_COL = "_bad_field_type"
@@ -238,6 +266,8 @@ def run(
         "client_name", "client_tier", BAD_FIELD_COL, MISSING_FIELD_COL
     )
 
+    silver_df = valid_df.drop(BAD_FIELD_COL, MISSING_FIELD_COL)
+
     try:
         read_count = bronze_df.count()
         quarantined_count = quarantine_df.count()
@@ -259,6 +289,7 @@ def run(
             check_not_null(valid_df, "event_id", severity="ERROR", **silver_info),
             check_not_null(valid_df, "client_id", severity="ERROR", **silver_info),
             check_not_null(valid_df, "client_name", severity="ERROR", **silver_info),
+            check_expected_schema(silver_df, SILVER_CRM_EVENTS_SCHEMA, **silver_info),
             build_result("unique_event_id", "ERROR", duplicate_keys, valid_count, **info),
             build_result(
                 "row_reconciliation",
@@ -278,7 +309,6 @@ def run(
         replace_partition(spark, quarantine_df, quarantine_path, batch_date)
         write_audit_results(spark, results, audit_path)
         enforce_dq_gate(results)
-        silver_df = valid_df.drop(BAD_FIELD_COL, MISSING_FIELD_COL)
         replace_partition(spark, silver_df, silver_path, batch_date)
     finally:
         checked_df.unpersist()
