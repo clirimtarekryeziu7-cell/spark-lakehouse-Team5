@@ -22,7 +22,7 @@
 | Gold | `gold_client_engagement` | Li | Done — verified on 14-day slice and 200 days (§6.2) |
 | DQ | DQ gate tasks (`dq_bronze_gate`, `dq_silver_gate`, `dq_gold_gate`) wiring | _TBD_ | |
 | Orchestration | DAG wiring, backfill idempotency | _TBD_ | |
-| Reporting | View 2 (HR, Attrition & eNPS) | Hnin | Not started |
+| Reporting | View 2 (HR, Attrition & eNPS) | Hnin | Done — checked on the 14-day slice; attrition charts need the 200-day run |
 | Reporting | View 4 (Pipeline & Data Quality) | Hnin | Done — checked on the 14-day audit table |
 | Reporting | View 1 (Finance & Project Profitability) | Cli | Built; smoke-tested (`tests/test_reporting_finance.py`) and checked on the 14-day real data |
 | Reporting | View 3 (CRM Client Engagement) | Li | |
@@ -457,6 +457,21 @@ repeated-survey rule is only covered by tests.
 
 Open: how churn is evaluated on the holdout, which has no surveys (`docs/architecture.md` §2.3). The real attrition and churn labels can only be checked on the 200-day backfill (113 departures, wave 2; about 40
 wave-1 employees with `churned_within_quarter = 1`, counted from the landing files).
+
+### Dashboard view 2: HR, Attrition & eNPS Pulse (Hnin)
+`reporting/views/hr_enps.py`, checked 2026-12-14 on the 14-day local Gold tables (one survey wave, 2026-01-09 to 2026-01-14).
+
+| Check | Result |
+| :--- | :--- |
+| Company tiles | eNPS −66.0, 742 respondents, headcount 1,200; the same as `gold_hr_enps_analytics` above |
+| eNPS by department | Engineering −71.1, Finance −67.2, Data −66.4, Consulting −65.5, Sales −59.0, Operations −57.1 |
+| Recomputed with plain SQL | Group eNPS, respondents, driver averages and headcounts for every department × work mode selection, plus the comment counts: 1,232 values, 0 different (before the PR #15 review, so including the seniority groups that filters no longer offer) |
+| Small groups | No group has to be hidden on the 14 days. Smallest ones the page offers: seniority 32 respondents, department × work mode 14 respondents and 24 employees, department × compa-ratio 18 employees. To check again after the 200-day run |
+| Attrition | 0 leavers, shown as "not final yet" because the 90 days end on 2026-04-08. The charts and the change since the previous wave were only checked with made-up data; real numbers need the 200-day run |
+| Comments | 8,103 comments with 128 different texts (per question), so identical texts are shown once with a count |
+| Tests | `tests/test_reporting_hr_enps.py`, 16 passed: eNPS and driver averages from counts, hidden small groups, no seniority or compa-ratio groups with filters that would reveal them, comment scores with their scale, attrition rates, change since the previous wave, filters, text search, empty tables |
+| PR #15 review (Li) | Fixed: groups of fewer than 5 people could be calculated by comparing filter settings. Every result the page offers was written as an equation and solved for the small groups (14 days): before, 14 seniority groups and 3 compa-ratio groups could be calculated; now 0. The average score of a comment no longer changes with the filters, because two filtered averages gave the score of single comments. Also added: response rate, "so far" while the 90 days are open, attrition groups with headcount when nobody has left, company eNPS next to a filtered result, one scale per comment score |
+| Look | Checked in a browser, light and dark, also with made-up second-wave data |
 
 ### Dashboard view 4: Pipeline & Data Quality Health (Hnin)
 `reporting/views/dq_health.py`, checked 2026-12-13 on the 14-day local `dq_audit_results` (Finance Silver not run locally).
