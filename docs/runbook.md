@@ -160,3 +160,24 @@ docker compose exec airflow-scheduler airflow dags trigger medallion_daily_pipel
   full-recompute tables such as `silver_employees_scd2`) so downstream tables, quarantine and `dq_audit_results`
   stop reflecting the withdrawn data.
 - <!-- TODO: Add any project-specific issues and fixes you encountered (e.g., weekend `fx_rates` sensor handling, Spark memory tuning, DuckDB Delta lock/refresh notes). -->
+
+---
+
+## 8. Churn Model (Bonus)
+
+Needs the Gold tables of the full 200 days (section 4; `lakehouse/full200` below). The daily run builds the training snapshot
+(wave 1); the test snapshot is built once by hand. Design: `docs/architecture.md` §2.3.
+
+```powershell
+# 1. Test snapshot: cut-off 2026-04-21, labels until 2026-07-19
+docker compose run --rm --no-deps -e SPARK_MASTER_URL="local[4]" spark-master python3 /opt/workspace/spark_jobs/gold/build_employee_churn_features.py --batch-date 2026-07-19 --cutoff-date 2026-04-21 --lakehouse-root /opt/workspace/lakehouse/full200
+
+# 2. Train and test the three models (on the host, no Docker)
+uv run python -m ml.train_churn_model --lakehouse-root lakehouse/full200
+```
+
+The script prints ROC-AUC and the top features and writes `metrics.csv` and `feature_importance.csv` to
+`<lakehouse>/ml/churn_model/test_cutoff=<date>/`. A new run replaces only the files of the same test date.
+
+**Holdout:** after loading the 70 days, run step 1 with `--batch-date 2026-09-27 --cutoff-date 2026-07-20 --label-days 70`
+and step 2 with `--test-cutoff 2026-07-20`.

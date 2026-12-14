@@ -392,6 +392,52 @@ def test_churn_waves_are_separate_partitions(spark, lakehouse: Path) -> None:
     ) == {"rows": 0}
 
 
+def test_churn_eval_snapshot_as_of_a_later_date(spark, lakehouse: Path) -> None:
+    job = build_employee_churn_features
+    root = str(lakehouse)
+    _data_reaches(spark, lakehouse, "2026-02-05")
+    job.run(spark, "2026-02-05", lakehouse_root=root)
+    main = sorted(_gold(spark, lakehouse, job.TABLE_NAME).collect())
+
+    for _ in range(2):  # the re-run replaces only its own cut-off
+        for cutoff in ("2026-01-25", "2026-02-02"):
+            job.run(spark, "2026-02-05", lakehouse_root=root, cutoff_date=cutoff, label_days=10)
+    df = _gold(spark, lakehouse, job.EVAL_TABLE_NAME)
+    assert sorted((str(r.cutoff_date), r.emp_id) for r in df.collect()) == [
+        ("2026-01-25", "E1"),
+        ("2026-01-25", "E2"),
+        ("2026-01-25", "E3"),
+        ("2026-02-02", "E1"),  # E3 left on Feb 1
+        ("2026-02-02", "E2"),
+    ]
+    rows = {r.emp_id: r for r in df.filter("cutoff_date = '2026-01-25'").collect()}
+    assert rows["E2"].department == "Sales"  # moved on Jan 10
+    assert (rows["E1"].snapshot_wave, rows["E1"].enps_score) == (1, 10)  # wave 2 is later
+    assert rows["E1"].total_hours == 22.0  # includes the work of Jan 20
+    assert rows["E1"].label_horizon_end == d("2026-02-03")  # 10 days, all in the data
+    assert {e: r.churned_within_quarter for e, r in rows.items()} == {"E1": 0, "E2": 0, "E3": 1}
+    unknown = df.filter("cutoff_date = '2026-02-02' AND churned_within_quarter IS NOT NULL")
+    assert unknown.count() == 0  # these 10 days end on Feb 11
+
+    assert sorted(_gold(spark, lakehouse, job.TABLE_NAME).collect()) == main
+    assert {t for t, _ in _audit(spark, lakehouse)} == {
+        "gold_employee_churn_features",
+        "gold_employee_churn_features_wave_1_cutoff_2026-01-25",
+        "gold_employee_churn_features_wave_1_cutoff_2026-02-02",
+    }
+
+
+def test_churn_eval_snapshot_refuses_dates_it_cannot_build(spark, lakehouse: Path) -> None:
+    run = build_employee_churn_features.run
+    root = str(lakehouse)
+    with pytest.raises(ValueError, match="no survey wave ended before"):
+        run(spark, "2026-03-02", lakehouse_root=root, cutoff_date="2026-01-10")
+    with pytest.raises(ValueError, match="needs data up to 2026-04-20"):
+        run(spark, "2026-03-02", lakehouse_root=root, cutoff_date="2026-04-21")
+    with pytest.raises(ValueError, match="only be changed together"):
+        run(spark, "2026-03-02", lakehouse_root=root, label_days=70)
+
+
 def test_hr_attrition_buckets(spark, lakehouse: Path) -> None:
     build_hr_attrition.run(spark, "2026-03-02", lakehouse_root=str(lakehouse))
     rows = {

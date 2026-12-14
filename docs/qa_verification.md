@@ -27,7 +27,7 @@
 | Reporting | View 1 (Finance & Project Profitability) | Cli | Built; smoke-tested (`tests/test_reporting_finance.py`) and checked on the 14-day real data |
 | Reporting | View 3 (CRM Client Engagement) | Li | |
 | Docs | `architecture.md` §1 diagram & §7, README | _TBD_ | |
-| Bonus | Churn model (ROC-AUC + feature importance) | Hnin | Not started |
+| Bonus | Churn model (ROC-AUC + feature importance) | Hnin | Code done and tested on made-up data; results need the 200-day Gold tables |
 
 ---
 
@@ -455,7 +455,7 @@ survey date equals its batch date here. The only difference is 4 comment scores 
 No employee answers twice in a wave and no `survey_id` is in two files in the 200 days (DuckDB on the landing files), so the
 repeated-survey rule is only covered by tests.
 
-Open: how churn is evaluated on the holdout, which has no surveys (`docs/architecture.md` §2.3). The real attrition and churn labels can only be checked on the 200-day backfill (113 departures, wave 2; about 40
+Churn model test and holdout: `docs/architecture.md` §2.3, results pending. The real attrition and churn labels can only be checked on the 200-day backfill (113 departures, wave 2; about 40
 wave-1 employees with `churned_within_quarter = 1`, counted from the landing files).
 
 ### Dashboard view 2: HR, Attrition & eNPS Pulse (Hnin)

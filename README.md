@@ -38,6 +38,7 @@ spark-lakehouse-starter/
 ├── dq/
 │   ├── framework.py              # `DQCheckResult`, `dq_audit_results` Delta writer, gate runner
 │   └── checks.py                 # TODO skeletons for full Bronze/Silver/Gold DQ suite
+├── ml/train_churn_model.py       # Bonus: churn models on the Gold feature table
 ├── reporting/
 │   ├── db.py                     # DuckDB `delta_scan` helper
 │   ├── app.py                    # Streamlit page frame; loads one module per tab
