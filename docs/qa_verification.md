@@ -22,7 +22,7 @@
 | Gold | `gold_client_engagement` | Li | |
 | DQ | DQ gate tasks (`dq_bronze_gate`, `dq_silver_gate`, `dq_gold_gate`) wiring | _TBD_ | |
 | Orchestration | DAG wiring, backfill idempotency | _TBD_ | |
-| Reporting | View 2 (HR, Attrition & eNPS) | Hnin | Not started |
+| Reporting | View 2 (HR, Attrition & eNPS) | Hnin | Done — checked on the 14-day slice; attrition charts need the 200-day run |
 | Reporting | View 4 (Pipeline & Data Quality) | Hnin | Done — checked on the 14-day audit table |
 | Reporting | View 1 (Finance & Project Profitability) | Cli | Built; smoke-tested (`tests/test_reporting_finance.py`) and checked on the 14-day real data |
 | Reporting | View 3 (CRM Client Engagement) | Li | |
@@ -453,6 +453,20 @@ repeated-survey rule is only covered by tests.
 
 Open: how churn is evaluated on the holdout, which has no surveys (`docs/architecture.md` §2.3). The real attrition and churn labels can only be checked on the 200-day backfill (113 departures, wave 2; about 40
 wave-1 employees with `churned_within_quarter = 1`, counted from the landing files).
+
+### Dashboard view 2: HR, Attrition & eNPS Pulse (Hnin)
+`reporting/views/hr_enps.py`, checked 2026-12-14 on the 14-day local Gold tables (one survey wave, 2026-01-09 to 2026-01-14).
+
+| Check | Result |
+| :--- | :--- |
+| Company tiles | eNPS −66.0, 742 respondents, headcount 1,200; the same as `gold_hr_enps_analytics` above |
+| eNPS by department | Engineering −71.1, Finance −67.2, Data −66.4, Consulting −65.5, Sales −59.0, Operations −57.1 |
+| Recomputed with plain SQL | Group eNPS, respondents, driver averages and headcounts for every department × work mode selection, plus the comment counts: 1,232 values, 0 different |
+| Small groups | 20 of the eNPS breakdowns above have hidden groups, all by seniority; no group with fewer than 5 respondents is shown. Two attrition breakdowns (compa-ratio in Finance + Onsite and Operations + Onsite) will also hide groups once somebody has left |
+| Attrition | 0 leavers, shown as "not final yet" because the 90 days end on 2026-04-08. The charts and the change since the previous wave were only checked with made-up data; real numbers need the 200-day run |
+| Comments | 8,103 comments with 128 different texts (per question), so identical texts are shown once with a count |
+| Tests | `tests/test_reporting_hr_enps.py`, 14 passed: eNPS and driver averages from counts, hidden small groups, attrition rates, change since the previous wave, filters, text search, empty tables |
+| Look | Checked in a browser, light and dark, also with made-up second-wave data |
 
 ### Dashboard view 4: Pipeline & Data Quality Health (Hnin)
 `reporting/views/dq_health.py`, checked 2026-12-13 on the 14-day local `dq_audit_results` (Finance Silver not run locally).
