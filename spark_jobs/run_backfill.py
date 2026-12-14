@@ -42,6 +42,7 @@ from spark_jobs.common import dq_layer_gate
 from spark_jobs.common.landing import missing_files
 from spark_jobs.common.spark_session import get_lakehouse_root, get_spark_session
 from spark_jobs.gold import (
+    build_client_engagement,
     build_department_finance,
     build_employee_churn_features,
     build_hr_attrition,
@@ -72,10 +73,10 @@ SILVER = (
     transform_crm_events,
     transform_surveys,
 )
-# TODO (Li): add `build_client_engagement` when it exists.
 GOLD = (
     build_project_profitability,
     build_department_finance,
+    build_client_engagement,
     build_hr_enps_analytics,
     build_employee_churn_features,
     build_hr_attrition,

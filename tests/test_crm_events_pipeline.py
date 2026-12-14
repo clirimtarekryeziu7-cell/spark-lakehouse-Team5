@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import pytest
+from delta.tables import DeltaTable
 from pyspark.sql.types import StringType, StructField, StructType
 
 from dq.framework import DQGateFailedError
@@ -151,10 +152,11 @@ def test_silver_crm_events_quarantine_enrichment_audit_and_idempotency(
     assert audit["quarantine_ratio"]["status"] == "WARN"
 
     # A failed schema check stops the job and leaves the published partition as it was.
-    before = sorted(read("silver", "silver_crm_events").collect(), key=lambda r: r["event_id"])
+    silver_path = join_path(str(lakehouse), "silver", "silver_crm_events")
+    silver_table = DeltaTable.forPath(spark, silver_path)
+    before = silver_table.history(1).first()["version"]
     wrong = StructType([StructField("event_id", StringType())])
     monkeypatch.setattr(transform_crm_events, "SILVER_CRM_EVENTS_SCHEMA", wrong)
     with pytest.raises(DQGateFailedError, match="expected_schema"):
         transform_crm_events.run(spark, BATCH_DATE, str(lakehouse), "test-run-3")
-    after = sorted(read("silver", "silver_crm_events").collect(), key=lambda r: r["event_id"])
-    assert after == before
+    assert silver_table.history(1).first()["version"] == before  # nothing was written at all

@@ -129,7 +129,7 @@ docker compose run --rm --no-deps -e SPARK_MASTER_URL="local[8]" spark-master py
 - After a stop or crash, run the same command again: finished dates are skipped, the interrupted date starts again.
 - `--max-days 20` ends the call after 20 dates. Progress is in `_backfill/done.csv`, seconds per job in `timings.csv`.
 - If a job or gate fails, the run stops with the error. Fix the cause and run the same command again.
-- **Time:** 3–6 minutes per date on a 4-core laptop (Jan 1–12). <!-- TODO: time of the full 200 dates. -->
+- **Time:** 3–6 minutes per date on a 4-core laptop (Jan 1–12); one date in its own call took 9 minutes, 2 of them for Gold. <!-- TODO: time of the full 200 dates. -->
 
 **Churn features for wave 2:** the DAG builds wave 1. For wave 2 run `build_employee_churn_features.py` by hand
 (section 3) with `--cutoff-wave 2` and the last loaded date as `--batch-date`. Wait until 2026-05-28 is loaded: before
