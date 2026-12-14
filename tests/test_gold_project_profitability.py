@@ -22,6 +22,7 @@ from spark_jobs.gold.labor import (
     data_through,
     department_capacity,
     hours_without_capacity,
+    input_not_empty,
     join_problems,
 )
 
@@ -451,3 +452,33 @@ def test_missing_rate_stops_the_job_before_gold_is_written(spark, tmp_path: Path
     assert {r["check_name"] for r in failed.collect()} >= {"pit_join_no_version"}
     assert not (tmp_path / "gold" / "gold_project_profitability").exists()
     assert not (tmp_path / "gold" / "gold_project_profitability_summary").exists()
+
+
+def test_empty_input_check_flags_only_the_empty_one(spark):
+    info = {"run_id": "r", "batch_date": BATCH, "layer": "gold", "table_name": "t"}
+    empty = invoices(spark, ("I1", "P1", 1.0, date(2026, 1, 5))).limit(0)
+    results = input_not_empty({"invoices": empty, "projects": projects(spark, ("P1", 1.0))}, **info)
+    assert {r.check_name: r.status for r in results} == {
+        "input_not_empty_invoices": "FAIL",
+        "input_not_empty_projects": "PASS",
+    }
+
+
+def test_empty_silver_input_stops_the_job_and_keeps_the_marts(spark, tmp_path: Path):
+    root = str(tmp_path)
+    _silver(spark, root, timesheets(spark, ("T1", "E1", "P1", date(2026, 1, 5), 8.0)))
+    gold.run(spark, BATCH, root, "good")
+    before = sorted(_read(spark, root, "gold", "gold_project_profitability").collect())
+
+    path = join_path(root, "silver", "silver_invoices")
+    spark.read.format("delta").load(path).limit(0).write.format("delta").mode("overwrite").save(
+        path
+    )
+    with pytest.raises(DQGateFailedError):
+        gold.run(spark, BATCH, root, "empty")
+
+    failed = _read(spark, root, "dq", "dq_audit_results").where(
+        "run_id = 'empty' AND status = 'FAIL'"
+    )
+    assert "input_not_empty_invoices" in {r["check_name"] for r in failed.collect()}
+    assert sorted(_read(spark, root, "gold", "gold_project_profitability").collect()) == before

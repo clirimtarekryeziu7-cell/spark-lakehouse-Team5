@@ -33,6 +33,7 @@ from spark_jobs.gold.labor import (
     data_through,
     department_capacity,
     hours_without_capacity,
+    input_not_empty,
     join_problems,
 )
 from spark_jobs.silver.finance_common import read_silver_table, unique_key_violations
@@ -111,6 +112,8 @@ def run(
     actual = {f.name: f.dataType.simpleString() for f in out.schema.fields}
     wrong_columns = sum(1 for c, t in EXPECTED_SCHEMA.items() if actual.get(c) != t)
     results = [
+        # Expenses are the mart's grain. Without timesheets the HR columns are NULL by design.
+        *input_not_empty({"expenses": expenses}, **info),
         row_count_record(out, **info),
         _result("expected_schema", wrong_columns, len(EXPECTED_SCHEMA), **info),
         *[check_not_null(out, column, **info) for column in [*GRAIN, "total_expense_eur"]],

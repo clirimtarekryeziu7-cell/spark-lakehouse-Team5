@@ -7,13 +7,18 @@
   its `work_date`, so a rate or department change only affects work done after it.
 - `department_capacity`: headcount and available hours per `(department, year_month)`, from the
   SCD2 versions where the employee is active, up to `data_through(timesheets)`.
+- `input_not_empty`: ERROR checks that each Silver input of a Finance Gold job has rows.
 """
 
 from __future__ import annotations
 
+from datetime import date, datetime, timezone
+
 from pyspark.sql import DataFrame
 from pyspark.sql import functions as F
 from pyspark.sql.window import Window
+
+from dq.framework import DQCheckResult
 
 # Hours one full-time employee can bill on one working day (Mon–Fri).
 STANDARD_DAY_HOURS = 8.0
@@ -146,3 +151,29 @@ def hours_without_capacity(costed: DataFrame, days: DataFrame, last_day) -> int:
     )
     available = days.select("emp_id", "department", F.col("day").alias("work_date"))
     return worked.join(available, ["emp_id", "department", "work_date"], "left_anti").count()
+
+
+def input_not_empty(inputs: dict[str, DataFrame], **info: str) -> list[DQCheckResult]:
+    """One ERROR check per Silver input: `input_not_empty_<name>` fails when it has no rows.
+
+    Every other check passes on empty data (nothing to count), so without these a Gold job reading
+    an empty or wiped Silver table would overwrite its mart with 0 rows.
+    """
+    results = []
+    for name, df in inputs.items():
+        rows = df.count()
+        results.append(
+            DQCheckResult(
+                run_id=info["run_id"],
+                batch_date=date.fromisoformat(str(info["batch_date"])),
+                layer=info["layer"],
+                table_name=info["table_name"],
+                check_name=f"input_not_empty_{name}",
+                severity="ERROR",
+                status="PASS" if rows else "FAIL",
+                failed_count=0 if rows else 1,
+                total_count=rows,
+                checked_at=datetime.now(timezone.utc),
+            )
+        )
+    return results

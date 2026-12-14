@@ -17,13 +17,14 @@ Monthly mart, grain `(project_id, year_month)`:
 
 Summary mart, grain `project_id`: the same metrics over all months.
 
-Both marts are rebuilt from all of Silver and overwritten after the DQ gate passes, so re-running
-any date gives the same tables (two writes: if the summary write fails, re-run the date). Checks
-(ERROR unless noted): expected schema, unique grain, non-NULL metrics, revenue and hours of both
-marts reconcile with Silver per project, every timesheet matches exactly one SCD2 version, credit
-notes <= 0 and invoiced revenue / hours / labour cost >= 0; WARN: `budget_overrun` (projects past
-100% of budget) and `duplicate_ts_id` (a `ts_id` in more than one Silver batch is counted once per
-copy, as in Silver).
+An empty Silver input fails `input_not_empty_<input>` (ERROR), so a wiped input can never overwrite
+the marts with 0 rows. Both marts are rebuilt from all of Silver and overwritten after the DQ gate
+passes, so re-running any date gives the same tables (two writes: if the summary write fails,
+re-run the date). Checks (ERROR unless noted): expected schema, unique grain, non-NULL metrics,
+revenue and hours of both marts reconcile with Silver per project, every timesheet matches exactly
+one SCD2 version, credit notes <= 0 and invoiced revenue / hours / labour cost >= 0; WARN:
+`budget_overrun` (projects past 100% of budget) and `duplicate_ts_id` (a `ts_id` in more than one
+Silver batch is counted once per copy, as in Silver).
 """
 
 from __future__ import annotations
@@ -40,7 +41,7 @@ from dq.checks import check_expected_schema, check_rate, check_unique_key, row_c
 from dq.framework import check_not_null, enforce_dq_gate, write_audit_results
 from spark_jobs.common.io import validate_batch_date, write_full_load
 from spark_jobs.common.spark_session import get_lakehouse_root, get_spark_session, join_path
-from spark_jobs.gold.labor import costed_timesheets, join_problems
+from spark_jobs.gold.labor import costed_timesheets, input_not_empty, join_problems
 from spark_jobs.silver.finance_common import read_silver_table
 from spark_jobs.silver.transform_employees_scd2 import TABLE_NAME as EMPLOYEES_SILVER
 from spark_jobs.silver.transform_invoices import INVOICES_SILVER, PROJECTS_SILVER
@@ -298,9 +299,19 @@ def run(
     monthly = build_project_profitability(invoices, costed, projects).cache()
     summary = build_project_summary(monthly).cache()
 
-    results = quality_checks(
-        monthly, summary, invoices, costed, timesheets, run_id=run_id, batch_date=batch_date
-    )
+    inputs = {
+        "invoices": invoices,
+        "timesheets": timesheets,
+        "employees": employees,
+        "projects": projects,
+    }
+    gold = {"run_id": run_id, "batch_date": batch_date, "layer": "gold", "table_name": GOLD_TABLE}
+    results = [
+        *input_not_empty(inputs, **gold),
+        *quality_checks(
+            monthly, summary, invoices, costed, timesheets, run_id=run_id, batch_date=batch_date
+        ),
+    ]
     write_audit_results(spark, results, join_path(root, "dq", "dq_audit_results"))
     enforce_dq_gate(results)  # before the writes: a failed gate leaves both marts as they were
     write_full_load(monthly, join_path(root, "gold", GOLD_TABLE))
