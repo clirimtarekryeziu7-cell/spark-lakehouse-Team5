@@ -115,8 +115,21 @@ docker compose exec airflow-scheduler airflow dags backfill medallion_daily_pipe
 ```
 
 **Time:** 24–36 minutes per date on one laptop (2 worker cores), measured on Jan 8–10. Most of it is starting Spark
-once per task. At that speed 200 dates would take more than 4 days. <!-- TODO: full 200-day backfill: method,
-commands and time (not run yet). -->
+once per task. At that speed 200 dates would take more than 4 days, so use the runner below for long ranges.
+
+### Many dates: `run_backfill.py`
+Same jobs, order and DQ gates as the DAG, but one Spark session for all dates. Gold is built once, after the last date
+of a call, because it is rebuilt from all of Silver anyway. Airflow stays the normal way to run the pipeline.
+
+```powershell
+docker compose run --rm --no-deps -e SPARK_MASTER_URL="local[8]" spark-master python3 /opt/workspace/spark_jobs/run_backfill.py --start-date 2026-01-01 --end-date 2026-07-19 --lakehouse-root /opt/workspace/lakehouse/full200
+```
+
+- Start with an empty lakehouse folder (`lakehouse/full200` here) and let nothing else write to it.
+- After a stop or crash, run the same command again: finished dates are skipped, the interrupted date starts again.
+- `--max-days 20` ends the call after 20 dates. Progress is in `_backfill/done.csv`, seconds per job in `timings.csv`.
+- If a job or gate fails, the run stops with the error. Fix the cause and run the same command again.
+- **Time:** 3–6 minutes per date on a 4-core laptop (Jan 1–12). <!-- TODO: time of the full 200 dates. -->
 
 **Churn features for wave 2:** the DAG builds wave 1. For wave 2 run `build_employee_churn_features.py` by hand
 (section 3) with `--cutoff-wave 2` and the last loaded date as `--batch-date`. Wait until 2026-05-28 is loaded: before

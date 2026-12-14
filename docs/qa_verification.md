@@ -474,6 +474,17 @@ Not covered: `gold_project_profitability` in a real Airflow run, `gold_client_en
 run on bad data (only tested in pytest). The run was made before PR #14 (clients are checked before they are written,
 `expected_schema` for the CRM tables) and the PR #13 review fixes (same HR Gold rows on the 14 days, 16 more audit rows).
 
+### 6.3 Backfill runner `run_backfill.py` (Hnin)
+Same jobs, order and gates as the DAG in one Spark session (`docs/runbook.md` §4), checked 2026-12-14.
+
+| Check | Result |
+| :--- | :--- |
+| Jan 1–12 into an empty lakehouse | All Bronze, Silver and Gold gates passed; 3–6 minutes per date |
+| Stopped by force during Jan 2, then the same command again | Jan 1 skipped, Jan 2 started again. All 29 tables match an uninterrupted run of Jan 1–3: same rows and content apart from timestamps and run ids, 313 audit rows in both. Only Finance Gold sums differ, by less than 0.0000001 EUR (order in which Spark adds doubles) |
+| Tests | `tests/test_run_backfill.py`, 8 passed: every Silver and Gold job of the DAG is included, order, Gold after the last date, restart after a failed job or gate, gaps and missing files stop the run before it starts |
+
+Not covered: a comparison with Airflow's output for the same dates, and the 200 days (§7).
+
 ### Dashboard view 4: Pipeline & Data Quality Health (Hnin)
 `reporting/views/dq_health.py`, checked 2026-12-13 on the 14-day local `dq_audit_results` (Finance Silver not run locally).
 The numbers below were recomputed with DuckDB on 2026-12-14 (at `dda7dd2`), from the Bronze and quarantine tables and not only from
