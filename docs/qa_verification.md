@@ -349,7 +349,10 @@ _Owners to fill._
 
 ### Dashboard view 4: Pipeline & Data Quality Health (Hnin)
 `reporting/views/dq_health.py`, checked 2026-12-13 on the 14-day local `dq_audit_results` (Finance Silver not run locally).
-The QA reviewer recomputed the numbers with DuckDB.
+The numbers below were recomputed with DuckDB on 2026-12-14 (at `dda7dd2`), from the Bronze and quarantine tables and not only from
+the audit table: all equal. Before that update the page showed 80,862 rows and 847 checks. The extra 15,600 rows are
+employees: `transform_employees_scd2` was re-run for Jan 1–13, because its older runs had written no `quarantine_ratio`.
+The extra 67 checks come from that run (39) and from re-running `transform_surveys` after the PR #9 fixes (28).
 
 | Check | Result |
 | :--- | :--- |
