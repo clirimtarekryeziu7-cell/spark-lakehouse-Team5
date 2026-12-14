@@ -76,7 +76,10 @@ def test_transform_clients_silver_quarantine_dq_audit_and_idempotency(
         landing_root,
         [
             " VIP_CORP_001 , VIP Corporation , Enterprise ",
+            # Same name, other tier, listed first: only `tier` in the dedup order decides.
+            "CLI_0002,Acme Industries,Silver",
             "CLI_0002,Acme Industries,Gold",
+            "CLI_0002,Acme Old Name,Gold",
             ",Missing ID Corp,Silver",
             "CLI_BAD_TIER,Bad Tier Co,Platinum",
         ],
@@ -122,22 +125,27 @@ def test_transform_clients_silver_quarantine_dq_audit_and_idempotency(
         "CLI_0002": ("Acme Industries", "Gold"),
     }
 
-    # Quarantined rows: exactly 2 rows with expected dq_reasons, no duplicates after re-run.
-    assert quarantine_df.count() == 2
+    # Quarantined rows: exactly 4 rows with expected dq_reasons, no duplicates after re-run.
+    assert quarantine_df.count() == 4
     reasons = [tuple(row["dq_reasons"]) for row in quarantine_df.collect()]
     assert ("missing_client_id",) in reasons
     assert ("invalid_client_tier",) in reasons
+    assert reasons.count(("duplicate_client_id",)) == 2
+    assert quarantine_df.filter("client_id = 'CLI_0002' AND tier = 'Silver'").count() == 1
 
-    # DQ audit results: schema matches DQ_AUDIT_SCHEMA and contains 1 PASS record after re-run.
+    # DQ audit results: schema matches DQ_AUDIT_SCHEMA and one row per check after re-run.
     assert audit_df.schema.names == DQ_AUDIT_SCHEMA.names
     assert [f.dataType for f in audit_df.schema.fields] == [
         f.dataType for f in DQ_AUDIT_SCHEMA.fields
     ]
     assert {(r["check_name"], r["status"]) for r in audit_df.collect()} == {
         ("not_null_client_id", "PASS"),
+        ("unique_client_id", "PASS"),
+        ("row_reconciliation", "PASS"),
+        ("quarantine_ratio", "WARN"),
         ("expected_schema", "PASS"),
     }
-    assert audit_df.count() == 2
+    assert audit_df.count() == 5
     audit_row = audit_df.filter("check_name = 'not_null_client_id'").first()
     assert audit_row["run_id"] == "test-run-2"
     assert audit_row["status"] == "PASS"

@@ -72,7 +72,7 @@ quarantine it).
 
 | Silver table | Job | Write strategy | Key columns | Dedup (extra copies are quarantined) |
 | :--- | :--- | :--- | :--- | :--- |
-| `silver_clients` | `transform_clients.py` (reference job) | Full overwrite | `client_id, client_name, tier` | `client_id`: latest `_ingested_at`, then `client_name` |
+| `silver_clients` | `transform_clients.py` (reference job) | Full overwrite | `client_id, client_name, tier` | `client_id`: latest `_ingested_at`, then `client_name`, `tier`; extra copies go to quarantine |
 | `silver_projects` | `transform_projects.py` | Full overwrite | `project_id, client_id, budget_eur (double), status` | `project_id`: latest `_ingested_at`, highest `budget_eur`, then `client_id`, `status` |
 | `silver_crm_events` | `transform_crm_events.py` | `replaceWhere` on `_batch_date` | `event_id, client_id, client_name, client_tier, event_type, event_ts, event_date, payload_raw` and typed payload columns | `event_id` within the batch: earliest `event_ts`, then `client_id`, `event_type`, `payload_raw`, `_source_file`, `timestamp_raw` |
 
@@ -283,7 +283,9 @@ batch (§4.3 wording); tables with duplicates also report them separately as `du
 | Bronze | all tables with `_corrupt_record` (all except `clients`, `timesheets`) | `corrupt_records` | `WARN` | `_corrupt_record IS NOT NULL` count = 0 (malformed source rows kept in Bronze; "zero silent data loss") | Log; Silver quarantines them with `malformed_record` |
 | Bronze | `clients`, `projects`, `survey_questions` | `non_empty_partition` | `ERROR` | Snapshot has > 0 rows | Fail `dq_bronze_gate` |
 | Bronze | all 10 tables (`employee_surveys` only gets this one) | `row_count` | `INFO` | Always `PASS`; `total_count` = rows in the batch (feeds dashboard view 4) | Log only |
-| Silver | `silver_clients` | `not_null_client_id`, `expected_schema` | `ERROR` | `client_id IS NOT NULL`; schema = `SILVER_CLIENTS_SCHEMA` | Fail task before Silver is written |
+| Silver | `silver_clients` | `not_null_client_id`, `unique_client_id`, `row_reconciliation`, `expected_schema` | `ERROR` | `client_id` non-null and unique; Bronze rows = Silver + quarantine; schema = `SILVER_CLIENTS_SCHEMA` | Fail task before Silver is written |
+| Silver | `silver_clients` | `quarantine_ratio` | `WARN` | Share of quarantined rows ≤ 8% | Log |
+| Silver | `silver_clients` | quarantine routing | – | `missing_client_id`, `missing_client_name`, `invalid_client_tier`, `duplicate_client_id` | Row goes to `silver_quarantine/clients` with `dq_reasons` |
 | Silver | `silver_crm_events` | `not_null_event_id`, `not_null_client_id`, `not_null_client_name`, `unique_event_id` | `ERROR` | Keys are non-null and unique, and every event has its client, in the cleansed batch | Fail task before Silver is written |
 | Silver | `silver_crm_events`, `silver_projects` | `expected_schema` | `ERROR` | Column names and types equal `SILVER_CRM_EVENTS_SCHEMA` / `SILVER_PROJECTS_SCHEMA` | Fail task before Silver is written |
 | Silver | `silver_projects` | `not_null_project_id`, `unique_project_id` | `ERROR` | Key is non-null and unique | Fail task before Silver is written |

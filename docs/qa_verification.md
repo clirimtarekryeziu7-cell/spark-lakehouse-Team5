@@ -408,16 +408,19 @@ So no event had an unknown client, a badly typed numeric value or a missing payl
 
 ### 5.3 Tests
 
-`docker compose run --rm spark-master pytest -q`: 25 passed.
+Last run 2026-12-14: `docker compose run --rm spark-master pytest -q --ignore=tests/test_reporting_dq_health.py`:
+166 passed, 2 skipped (no Streamlit in the Spark image). The ignored file needs pandas, which the image does not have;
+the reporting tests are run with `uv run pytest tests/test_reporting_*.py`.
 
 | Test | Covers |
 | :--- | :--- |
-| `tests/test_crm_events_pipeline.py` | Payload typing, client join, unknown client quarantined (and not winning dedup over a valid copy), badly typed and missing payload fields (WARN, row kept), quarantine reasons (malformed, missing client, bad type / timestamp / payload, duplicate `event_id`), deterministic tie, raw timestamp kept, no row lost, audit rows, re-run idempotency |
+| `tests/test_clients_pipeline.py` | Bronze metadata, cleansing, quarantine reasons (incl. duplicate `client_id`), audit rows, re-run idempotency, DQ gate |
+| `tests/test_crm_events_pipeline.py` | Payload typing, client join, unknown client quarantined (and not winning dedup over a valid copy), badly typed and missing payload fields (WARN, row kept), quarantine reasons (malformed, missing client, bad type / timestamp / payload, duplicate `event_id`), deterministic tie, raw timestamp kept, no row lost, audit rows, re-run idempotency, failed schema check writes nothing |
 | `tests/test_silver_projects.py` | Typing, quarantine reasons (unknown client, bad budget / status, missing id, duplicate), audit rows, re-run idempotency |
 | `tests/test_silver_schema_gate.py` | A failed `expected_schema` check keeps the published `silver_clients` / `silver_projects` unchanged |
 
 Since `expected_schema` was added to `silver_clients`, `silver_projects` and `silver_crm_events` (2026-12-13), a run writes
-2, 5 and 10 audit rows respectively. The audit row counts in §5.1 and §5.2 are from runs made before that.
+5, 5 and 10 audit rows respectively. The audit row counts in §5.1 and §5.2 are from runs made before that.
 
 ### 5.4 Skew evidence
 Method, before/after metrics, limits and Spark UI screenshots: [`architecture.md` §5](./architecture.md).
