@@ -7,12 +7,14 @@ from pathlib import Path
 
 import pytest
 from pyspark.sql import Row
+from pyspark.sql import functions as F
 
 from dq.checks import check_zero_null_eur
 from dq.framework import DQGateFailedError
 from spark_jobs.common.spark_session import join_path
 from spark_jobs.gold import build_department_finance as gold
-from spark_jobs.gold.build_department_finance import build_department_finance
+from spark_jobs.gold.build_department_finance import build_department_finance, department_hr_metrics
+from spark_jobs.gold.labor import active_days, costed_timesheets, department_capacity
 from spark_jobs.silver import transform_expenses, transform_invoices, transform_invoices_expenses
 from spark_jobs.silver.transform_expenses import build_expenses
 from spark_jobs.silver.transform_invoices import build_invoices
@@ -295,11 +297,77 @@ def test_department_totals_per_month(spark):
             ),
         ]
     )
+    no_hr = spark.createDataFrame(
+        [],
+        "department string, year_month string, headcount bigint, available_hours double, "
+        "billable_hours double, billable_utilization_pct double",
+    )
     result = {
-        r["year_month"]: (r["total_expense_eur"], r["expense_count"])
-        for r in build_department_finance(expenses).collect()
+        r["year_month"]: (r["total_expense_eur"], r["expense_count"], r["headcount"])
+        for r in build_department_finance(expenses, no_hr).collect()
     }
-    assert result == {"2026-01": (150.0, 2), "2026-02": (10.0, 1)}
+    assert result == {"2026-01": (150.0, 2, None), "2026-02": (10.0, 1, None)}
+
+
+def hr_tables(spark):
+    """E1 works in Data from 1 Jan, moves to Sales on 6 Jan; one 8h day in each department."""
+    employees = spark.createDataFrame(
+        [
+            Row(
+                emp_id="E1",
+                department="Data",
+                hourly_rate_eur=50.0,
+                valid_from=date(2026, 1, 1),
+                valid_to=date(2026, 1, 5),
+                is_active=True,
+            ),
+            Row(
+                emp_id="E1",
+                department="Sales",
+                hourly_rate_eur=60.0,
+                valid_from=date(2026, 1, 6),
+                valid_to=date(9999, 12, 31),
+                is_active=True,
+            ),
+        ]
+    )
+    timesheets = spark.createDataFrame(
+        [
+            Row(
+                ts_id="T1",
+                emp_id="E1",
+                project_id="P1",
+                work_date=date(2026, 1, 2),
+                hours=8.0,
+                _batch_date=date(2026, 1, 2),
+            ),
+            Row(
+                ts_id="T2",
+                emp_id="E1",
+                project_id="P1",
+                work_date=date(2026, 1, 7),
+                hours=8.0,
+                _batch_date=date(2026, 1, 7),
+            ),
+        ]
+    )
+    return employees, timesheets
+
+
+def test_headcount_and_utilization_follow_the_department_on_work_date(spark):
+    employees, timesheets = hr_tables(spark)
+    costed = costed_timesheets(timesheets, employees)
+    hr = {
+        r["department"]: r
+        for r in department_hr_metrics(
+            costed, department_capacity(active_days(employees, date(2026, 1, 9)))
+        ).collect()
+    }
+    # Data: Thu 1, Fri 2, Mon 5 = 3 weekdays; Sales: Tue 6 .. Fri 9 = 4 weekdays.
+    assert (hr["Data"]["headcount"], hr["Data"]["available_hours"]) == (1, 24.0)
+    assert hr["Data"]["billable_utilization_pct"] == pytest.approx(8 / 24 * 100)
+    assert (hr["Sales"]["headcount"], hr["Sales"]["billable_hours"]) == (1, 8.0)
+    assert hr["Sales"]["billable_utilization_pct"] == pytest.approx(25.0)
 
 
 # ---------- the whole jobs against Delta ----------
@@ -418,44 +486,113 @@ def test_entry_point_still_builds_invoices_when_expenses_fail(spark, tmp_path: P
     assert not (tmp_path / "silver" / "silver_expenses").exists()
 
 
-def test_gold_job_rerun_gives_the_same_mart(spark, tmp_path: Path):
-    root = str(tmp_path)
-    rows = [
-        Row(
-            exp_id="E1",
-            department="Data",
-            category="Training",
-            amount=1.0,
-            currency="EUR",
-            expense_date=date(2026, 1, 2),
-            rate_to_eur=1.0,
-            amount_eur=100.0,
-            _batch_date=date(2026, 1, 2),
-        ),
-        Row(
-            exp_id="E2",
-            department="Sales",
-            category="Hardware",
-            amount=1.0,
-            currency="EUR",
-            expense_date=date(2026, 1, 2),
-            rate_to_eur=1.0,
-            amount_eur=50.0,
-            _batch_date=date(2026, 1, 2),
-        ),
-    ]
-    spark.createDataFrame(rows).write.format("delta").save(
-        join_path(root, "silver", "silver_expenses")
+def _expense_row(exp_id: str, department: str, category: str, day: date, eur: float) -> Row:
+    return Row(
+        exp_id=exp_id,
+        department=department,
+        category=category,
+        amount=eur,
+        currency="EUR",
+        expense_date=day,
+        rate_to_eur=1.0,
+        amount_eur=eur,
+        _batch_date=day,
     )
 
+
+def _department_inputs(spark, root: str) -> None:
+    """Expenses in Jan and Feb; HR data up to Tue 3 Feb (E1 moves Data -> Sales on 6 Jan)."""
+    expenses = [
+        _expense_row("E1", "Data", "Training", date(2026, 1, 2), 100.0),
+        _expense_row("E2", "Sales", "Hardware", date(2026, 1, 2), 50.0),
+        _expense_row("E3", "Sales", "Travel", date(2026, 2, 3), 20.0),
+    ]
+    spark.createDataFrame(expenses).write.format("delta").save(
+        join_path(root, "silver", "silver_expenses")
+    )
+    employees, timesheets = hr_tables(spark)
+    february = spark.createDataFrame(
+        [
+            Row(
+                ts_id="T3",
+                emp_id="E1",
+                project_id="P1",
+                work_date=date(2026, 2, 3),
+                hours=8.0,
+                _batch_date=date(2026, 2, 3),
+            ),
+        ]
+    )
+    employees.write.format("delta").save(join_path(root, "silver", "silver_employees_scd2"))
+    timesheets.unionByName(february).write.format("delta").save(
+        join_path(root, "silver", "silver_timesheets")
+    )
+
+
+def _mart_rows(spark, root: str) -> dict:
+    mart = _read(spark, root, "gold", "gold_department_finance").collect()
+    return {(r["department"], r["category"], r["year_month"]): r.asDict() for r in mart}
+
+
+def test_gold_job_rerun_gives_the_same_mart(spark, tmp_path: Path):
+    root = str(tmp_path)
+    _department_inputs(spark, root)
+
     gold.run(spark, BATCH, root, "run-1")
+    first = _mart_rows(spark, root)
     counts = gold.run(spark, BATCH, root, "run-2")
 
-    mart = _read(spark, root, "gold", "gold_department_finance")
     audit = _read(spark, root, "dq", "dq_audit_results").where(
         "table_name = 'gold_department_finance'"
     )
-    assert counts == {"rows": 2}
-    assert mart.count() == 2
+    assert counts == {"rows": 3}
+    assert _mart_rows(spark, root) == first
+    data = first[("Data", "Training", "2026-01")]
+    assert (data["headcount"], data["billable_hours"]) == (1, 8.0)
+    # Capacity runs to the last day of HR data (3 Feb), not to the run's batch_date (2 Jan):
+    # E1 is in Data on Thu 1, Fri 2 and Mon 5 Jan.
+    assert data["available_hours"] == 24.0
+    sales_feb = first[("Sales", "Travel", "2026-02")]
+    assert (sales_feb["headcount"], sales_feb["available_hours"]) == (1, 16.0)  # Mon 2, Tue 3 Feb
     assert audit.where("status = 'FAIL'").count() == 0
     assert {r["run_id"] for r in audit.collect()} == {"run-2"}
+
+
+def test_rerunning_an_old_date_after_later_data_gives_the_same_mart(spark, tmp_path: Path):
+    """Re-running 2 Jan once February is loaded must not change utilization or headcount."""
+    root = str(tmp_path)
+    _department_inputs(spark, root)
+
+    gold.run(spark, "2026-02-03", root, "latest")
+    latest = _mart_rows(spark, root)
+    gold.run(spark, BATCH, root, "old-date")
+
+    assert _mart_rows(spark, root) == latest
+    assert latest[("Data", "Training", "2026-01")]["billable_utilization_pct"] == pytest.approx(
+        8 / 24 * 100
+    )
+    assert latest[("Sales", "Travel", "2026-02")]["headcount"] == 1
+
+
+def test_hours_without_capacity_stop_the_job_and_keep_the_mart(spark, tmp_path: Path):
+    root = str(tmp_path)
+    _department_inputs(spark, root)
+    gold.run(spark, "2026-02-03", root, "good")
+    before = _mart_rows(spark, root)
+
+    # E1's Sales version is marked inactive without a termination date, so the 7 Jan and 3 Feb
+    # timesheets have hours but no matching capacity.
+    broken = _read(spark, root, "silver", "silver_employees_scd2").withColumn(
+        "is_active", F.col("department") != "Sales"
+    )
+    broken.write.format("delta").mode("overwrite").save(
+        join_path(root, "silver", "silver_employees_scd2")
+    )
+    with pytest.raises(DQGateFailedError):
+        gold.run(spark, "2026-02-03", root, "broken")
+
+    failed = _read(spark, root, "dq", "dq_audit_results").where(
+        "run_id = 'broken' AND status = 'FAIL'"
+    )
+    assert [r["check_name"] for r in failed.collect()] == ["hours_without_capacity"]
+    assert _mart_rows(spark, root) == before

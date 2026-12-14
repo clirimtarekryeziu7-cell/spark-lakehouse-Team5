@@ -5,6 +5,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+from pyspark.sql.types import StringType, StructField, StructType
+
+from dq.framework import DQGateFailedError
 from spark_jobs.bronze import ingest_crm_surveys
 from spark_jobs.bronze.ingest_clients import ingest_clients
 from spark_jobs.common.spark_session import join_path
@@ -34,7 +38,7 @@ def _write(path: Path, text: str) -> None:
 
 
 def test_silver_crm_events_quarantine_enrichment_audit_and_idempotency(
-    spark, tmp_path: Path
+    spark, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     landing = tmp_path / "landing"
     lakehouse = tmp_path / "lakehouse"
@@ -131,7 +135,8 @@ def test_silver_crm_events_quarantine_enrichment_audit_and_idempotency(
         .filter("table_name = 'silver_crm_events'")
         .collect()
     }
-    assert len(audit) == 9
+    assert len(audit) == 10
+    assert audit["expected_schema"]["status"] == "PASS"
     assert {row["run_id"] for row in audit.values()} == {"test-run-2"}
     assert audit["not_null_client_name"]["status"] == "PASS"
     assert audit["unknown_client_id"]["status"] == "WARN"
@@ -144,3 +149,12 @@ def test_silver_crm_events_quarantine_enrichment_audit_and_idempotency(
     assert audit["unique_event_id"]["status"] == "PASS"
     assert audit["row_reconciliation"]["status"] == "PASS"
     assert audit["quarantine_ratio"]["status"] == "WARN"
+
+    # A failed schema check stops the job and leaves the published partition as it was.
+    before = sorted(read("silver", "silver_crm_events").collect(), key=lambda r: r["event_id"])
+    wrong = StructType([StructField("event_id", StringType())])
+    monkeypatch.setattr(transform_crm_events, "SILVER_CRM_EVENTS_SCHEMA", wrong)
+    with pytest.raises(DQGateFailedError, match="expected_schema"):
+        transform_crm_events.run(spark, BATCH_DATE, str(lakehouse), "test-run-3")
+    after = sorted(read("silver", "silver_crm_events").collect(), key=lambda r: r["event_id"])
+    assert after == before

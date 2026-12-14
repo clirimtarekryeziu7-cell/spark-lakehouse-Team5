@@ -170,9 +170,11 @@ services:
     environment:
       LAKEHOUSE_ROOT: /opt/workspace/lakehouse
       PYTHONPATH: /opt/workspace
-      # File events from a Windows bind mount may not reach the container; poll so that edits in
-      # reporting/views/ show up on refresh.
+      # File events from a Windows bind mount may not reach the container; poll for them. Keep the
+      # page open while editing: it reruns on save. Refreshing the browser (F5) instead of a rerun
+      # makes Streamlit drop the change and keep serving the old code.
       STREAMLIT_SERVER_FILE_WATCHER_TYPE: poll
+      STREAMLIT_SERVER_RUN_ON_SAVE: "true"
     volumes:
       - ./reporting:/opt/workspace/reporting
       - ./lakehouse:/opt/workspace/lakehouse:ro

@@ -14,17 +14,17 @@
 | Bronze | Ingest all 10 datasets, metadata cols, idempotent | Hnin | Done — verified on 14-day slice |
 | HR | `silver_employees_scd2`, `silver_timesheets` (+ quarantine) | Hnin | Done — verified on 14-day slice; 200-day run in §7 (pending) |
 | eNPS | `silver_survey_responses`, `silver_survey_answers` (+ quarantine) | Hnin | Done — verified on the 14-day slice and all 16 survey days (§3) |
-| Finance | `silver_fx_rates_daily`, `silver_invoices`, `silver_expenses` (+ quarantine), `gold_department_finance` | Cli | Silver done — 14-day slice matches SANITY_CHECKS; Gold expense metrics done, headcount/utilization wait for HR |
+| Finance | `silver_fx_rates_daily`, `silver_invoices`, `silver_expenses` (+ quarantine), `gold_department_finance` | Cli | Silver done — 14-day slice matches SANITY_CHECKS; Gold verified on 14-day slice in Docker (§4.3) |
 | CRM | `silver_clients`, `silver_projects`, `silver_crm_events` + skew evidence | Li | Done — verified on 14-day slice and 200 days |
-| Gold | `gold_hr_enps_analytics`, `gold_employee_churn_features` (+ `gold_hr_attrition`, `gold_survey_comments`) | Hnin | Not started |
-| Gold | `gold_project_profitability` | Cli | |
-| Gold | `gold_department_finance` | Cli | Expense metrics done; headcount & billable utilization need HR Silver |
-| Gold | `gold_client_engagement` | Li | Done — verified on 14-day slice and 200 days (§6) |
+| Gold | `gold_hr_enps_analytics`, `gold_employee_churn_features` (+ `gold_hr_attrition`, `gold_survey_comments`) | Hnin | Done — verified on 14-day slice; attrition and churn labels need the 200-day run (§7, pending) |
+| Gold | `gold_project_profitability` (+ `_summary`) | Cli | Done — verified on 14-day slice in Docker (§4.3); 200-day run pending |
+| Gold | `gold_department_finance` | Cli | Done — incl. headcount & utilization, verified on 14-day slice in Docker (§4.3); 200-day run pending |
+| Gold | `gold_client_engagement` | Li | Done — verified on 14-day slice and 200 days (§6.2) |
 | DQ | DQ gate tasks (`dq_bronze_gate`, `dq_silver_gate`, `dq_gold_gate`) wiring | _TBD_ | |
 | Orchestration | DAG wiring, backfill idempotency | _TBD_ | |
 | Reporting | View 2 (HR, Attrition & eNPS) | Hnin | Not started |
-| Reporting | View 4 (Pipeline & Data Quality) | Hnin | Not started |
-| Reporting | View 1 (Finance & Project Profitability) | Cli | |
+| Reporting | View 4 (Pipeline & Data Quality) | Hnin | Done — checked on the 14-day audit table |
+| Reporting | View 1 (Finance & Project Profitability) | Cli | Built; smoke-tested (`tests/test_reporting_finance.py`) and checked on the 14-day real data |
 | Reporting | View 3 (CRM Client Engagement) | Li | |
 | Docs | `architecture.md` §1 diagram & §7, README | _TBD_ | |
 | Bonus | Churn model (ROC-AUC + feature importance) | Hnin | Not started |
@@ -302,11 +302,40 @@ then `build_department_finance`.
 | Quarantine `fx_rates` / `expenses` / `invoices` | 0 / 639 / 43 | 0 / 639 / 43 ✅ |
 | Row counts after re-running `2026-01-05` | unchanged | unchanged ✅ |
 | `gold_department_finance` rows | 42 | 42 ✅ |
-| Finance rows in `dq_audit_results` (9 FX, 9 expenses, 11 invoices checks a day; 8 Gold) | 414 | 414 ✅ |
+| Finance rows in `dq_audit_results` (9 FX, 9 expenses, 11 invoices checks a day; 8 Gold, before the HR checks were added) | 414 | 414 ✅ |
 | Audit status | no FAIL | no FAIL. WARN: `orphan_project_id` on 13 days (1 day had no orphan), and `quarantine_ratio` for `silver_expenses` on 10 of 14 days now that duplicates count in it (a1cca58; counted from the landing files, the run above predates that change) ✅ |
 
 Not yet run: the Airflow DAG end to end (the CRM `transform_projects` task still has to be wired
 before `transform_invoices_expenses`), and the 200-day backfill on Delta.
+
+### 4.3 Finance Gold on real data (14-day slice, Docker, measured 2026-12-13)
+
+On the same lakehouse as §4.2, after building HR Silver (`transform_employees_scd2.py --batch-date
+2026-01-14`, then `transform_timesheets.py` for each day `2026-01-01` – `2026-01-14`), with
+`spark-submit --master local[2]` in the `spark-master` container:
+
+```bash
+J=/opt/workspace/spark_jobs/gold
+spark-submit $J/build_project_profitability.py --batch-date 2026-01-14
+spark-submit $J/build_department_finance.py --batch-date 2026-01-14
+```
+
+| Check | Expected | Result |
+| :--- | ---: | :---: |
+| HR Silver inputs: SCD2 versions / current; timesheet partitions | – | 1,204 / 1,200; 14 ✅ |
+| `gold_project_profitability` / `_summary` rows | one row per project-month / per project | 800 / 800 (all 14 days are in 2026-01) ✅ |
+| Net revenue = `SUM(silver_invoices.amount_eur)` | 25,261,743 | 25,261,743 (28,357,223 invoiced − 3,095,480 from 450 credit notes) ✅ |
+| Billable hours = `SUM(silver_timesheets.hours)` | 82,944 | 82,944 ✅ |
+| Timesheets with no / more than one SCD2 version | 0 / 0 of 26,711 | 0 / 0 ✅ |
+| Labour cost (point-in-time) / gross margin | – | 4,381,633 / 20,880,110 |
+| `gross_margin_pct` NULL (net revenue ≤ 0) | – | 27 projects (25 with negative net) |
+| `gold_department_finance` rows; `SUM(expense_count)` | 42; 6,552 | 42; 6,552 ✅ |
+| Headcount and utilization filled | all 42 rows | 42 ✅ |
+| Available hours, e.g. Consulting | 318 × 10 weekdays × 8 = 25,440 | 25,440 ✅ |
+| Billable utilization by department | ≤ 100% | 82.7% (Operations) – 88.0% (Consulting) ✅ |
+| Gold audit status | no FAIL | no FAIL. WARN: `budget_overrun` on 1 of 800 projects (a business signal) ✅ |
+| Re-run an old date (fix for Hnin's review): `build_department_finance.py --batch-date 2026-01-05` after the 2026-01-14 run, code at 33b0625 | same mart; Data utilization stays 86.0% (was 286.7% before the fix) | identical 42 rows, Data 86.0%, all six departments unchanged ✅ |
+| `hours_without_capacity` on that re-run | 0 of 26,711 timesheets | 0 of 26,711 ✅; 14 Gold checks, no FAIL, no WARN |
 
 ## 5. CRM (Li)
 
@@ -385,6 +414,10 @@ So no event had an unknown client, a badly typed numeric value or a missing payl
 | :--- | :--- |
 | `tests/test_crm_events_pipeline.py` | Payload typing, client join, unknown client quarantined (and not winning dedup over a valid copy), badly typed and missing payload fields (WARN, row kept), quarantine reasons (malformed, missing client, bad type / timestamp / payload, duplicate `event_id`), deterministic tie, raw timestamp kept, no row lost, audit rows, re-run idempotency |
 | `tests/test_silver_projects.py` | Typing, quarantine reasons (unknown client, bad budget / status, missing id, duplicate), audit rows, re-run idempotency |
+| `tests/test_silver_schema_gate.py` | A failed `expected_schema` check keeps the published `silver_clients` / `silver_projects` unchanged |
+
+Since `expected_schema` was added to `silver_clients`, `silver_projects` and `silver_crm_events` (2026-12-13), a run writes
+2, 5 and 10 audit rows respectively. The audit row counts in §5.1 and §5.2 are from runs made before that.
 
 ### 5.4 Skew evidence
 Method, before/after metrics, limits and Spark UI screenshots: [`architecture.md` §5](./architecture.md).
@@ -393,13 +426,52 @@ Method, before/after metrics, limits and Spark UI screenshots: [`architecture.md
 - The new `silver_crm_events` schema differs from an earlier local prototype; an existing table with the old schema has
   to be removed or moved aside before the first run.
 - `silver_projects` is now available; consumers that read `bronze/projects` can switch to it.
-- Not covered here: `gold_client_engagement` (§6) and DAG wiring. The CRM dashboard view is
+- Not covered here: `gold_client_engagement` (§6.2) and DAG wiring. The CRM dashboard view is
   `reporting/views/crm.py`, tested by `tests/test_reporting_crm.py`.
 
 ## 6. Gold, Orchestration & Reporting
-_Other owners to fill._
 
-### `gold_client_engagement` (Li, 2026-12-13)
+### 6.1 HR & eNPS Gold (Hnin)
+
+Definitions: `docs/architecture.md` §2.3. Ran all four jobs with `batch_date = 2026-01-14` on the 14-day Silver
+(last run 2026-12-14, after the PR #13 review fixes: all four tables have the same rows as before them, apart from
+`_gold_updated_at` and the random `comment_id`). Switching from `_batch_date` to `survey_date` changed no row: every
+survey date equals its batch date here. The only difference is 4 comment scores that are now hidden (see below).
+
+| Table | Result |
+| :--- | :--- |
+| `gold_hr_enps_analytics` | 87 cells; Σ `respondent_count` = 742 = employees with a valid response in the wave ✅; Σ `headcount` = 1,200 (wave 1 start); company eNPS = (53 − 543) ÷ 742 × 100 = **−66.04**; attrition windows not complete yet (first departure is after day 14) |
+| `gold_employee_churn_features` | 1,200 rows (= active on the as-of date ✅); 742 responded to wave 1; cut-off 2026-01-15 on the 14-day slice (wave 1 only reaches Jan 14 here; 2026-01-17 on 200 days); all labels NULL (`label_observed = false`) because the 90-day horizon isn't in the data yet — correct, not "stayed" |
+| `gold_hr_attrition` | 54 cells; compa buckets: `below_0.90` 296 · `0.90-1.10` 628 · `above_1.10` 276 employees |
+| `gold_survey_comments` | 8,103 = 7,361 answer comments (7,422 valid answers − 61 blank) + 742 overall comments ✅; no `emp_id` / `survey_id` / `survey_date`; small groups (< 5 people): 2,541 comments without seniority / work mode, of which 57 also without eNPS category and department; 4 of those are Q01 / OVERALL rows, whose score is hidden too (0 rows show an eNPS score without its category) |
+| Company driver averages (from `avg × n`) | Q02 3.08 · Q03 3.07 · Q04 3.29 · Q05 3.08 · Q06 3.20 · Q07 3.03 · Q08 3.18 · Q09 3.09 · Q10 2.92 (e.g. 742 Q02 answers, 743 Q10) |
+| DQ audit | 40 Gold audit rows (34 ERROR, 2 WARN, 4 INFO), all PASS |
+| Tests | `tests/test_gold_hr_enps.py`, 26 passed, on a hand-computable fixture: cell placement by the version valid on the survey date (incl. an employee who changed department between wave start and answering), eNPS, driver averages and their answer counts, headcount and 90-day attrition incl. a pre-wave leaver excluded, completeness following the data (not `batch_date`) and surviving an old-date re-run; churn cut-off / as-of, compa ratio vs peer median, timesheet features, wave-1 scores (not wave 2), label 1 / NULL / 0 as the horizon gets observed and kept on an old-date re-run, **post-cut-off raise and timesheet change no feature**, **late-arriving timesheet and survey excluded** (the survey still counts in analytics and comments, in the cell of its `survey_date`), backdated termination counted in churn and attrition, separate wave partitions + re-run, unknown wave no-op; attrition buckets; comments without identifiers, salted non-reproducible ids, small-group suppression incl. the eNPS score; before the first wave all four jobs are a no-op, also when Bronze was loaded for later days first (Silver survey tables exist but are empty), but fail if Bronze has surveys up to the batch date and Silver does not; an empty Silver input or an empty result fails the gate and leaves each of the four tables untouched; a second survey in a wave, or one delivered in two batches, counts once, does not move the churn cut-off, and does not replace a survey already known at the cut-off; the leakage check finds late data and stops the job; a wave-2 run keeps the audit rows of wave 1; suppression per eNPS category; answers without a valid response still count in driver averages, churn features and comments; re-running each job gives the same rows |
+| QA review | `lakehouse-qa-reviewer`: 1 blocker fixed (unsalted `comment_id` hash was reversible to the employee → per-run salt, exact date dropped, small-group suppression). Should-fix fixed: labels / completeness use the data horizon, not `batch_date`; backdated terminations counted; deterministic departure pick; `n_qXX` answer counts; driver-answer reconciliation and one-response-per-wave checks (the second is a WARN since PR #13; replacing two that couldn't fail); late timesheets excluded. Found when rebasing: all four jobs crashed when `silver_survey_responses` did not exist yet (2026-01-01..08 on a fresh daily run); now a no-op. Second review (2026-12-13): no blockers. Fixed: suppression ignored `enps_category`, so 295 comments could be narrowed to one person; missing test for answers whose response is quarantined; re-run test. Third review (2026-12-13): no blockers. Fixed: the Q01 / OVERALL score gave a suppressed eNPS category away (2 people). PR #13 review (2026-12-14): empty input overwrote a mart with 0 rows; a repeated survey failed the jobs; the leakage check could not fail; a wave-2 run deleted the audit rows of wave 1. QA of those fixes: 1 blocker fixed (the new empty-input check failed the jobs on Jan 1–8 when Bronze was loaded first), plus the cut-off moved by a late second survey and four test gaps. |
+
+No employee answers twice in a wave and no `survey_id` is in two files in the 200 days (DuckDB on the landing files), so the
+repeated-survey rule is only covered by tests.
+
+Open: how churn is evaluated on the holdout, which has no surveys (`docs/architecture.md` §2.3). The real attrition and churn labels can only be checked on the 200-day backfill (113 departures, wave 2; about 40
+wave-1 employees with `churned_within_quarter = 1`, counted from the landing files).
+
+### Dashboard view 4: Pipeline & Data Quality Health (Hnin)
+`reporting/views/dq_health.py`, checked 2026-12-13 on the 14-day local `dq_audit_results` (Finance Silver not run locally).
+The numbers below were recomputed with DuckDB on 2026-12-14 (at `dda7dd2`), from the Bronze and quarantine tables and not only from
+the audit table: all equal. Before that update the page showed 80,862 rows and 847 checks. The extra 15,600 rows are
+employees: `transform_employees_scd2` was re-run for Jan 1–13, because its older runs had written no `quarantine_ratio`.
+The extra 67 checks come from that run (39) and from re-running `transform_surveys` after the PR #9 fixes (28).
+
+| Check | Result |
+| :--- | :--- |
+| Quarantine rate, daily sources | 10.1% = 9,702 / 96,462 rows with a Silver quarantine result (of 108,158 ingested; the other 11,696 are Finance, not run locally) |
+| `timesheets` / `employee_surveys` | 26.6% (9,657 / 36,368) / 5.7% (45 / 787) |
+| Checks passed, warnings, failures | 96.7% of 914, 30, 0 (after the 98 rows that older local runs had left under old table names were deleted) |
+| Tests | `tests/test_reporting_dq_health.py`, 13 passed: rows add up to the ingested rows, lost or extra rows in Silver are an error, findings, run history, last 30 days by default, days that never ran stay blank, filters, unknown status or layer |
+| PR #12 review | Fixed: lost rows separated from rows without a quarantine result (0 lost in the 14 days); ✓ for passed and blue instead of green, so the statuses differ for color-blind readers; last 30 days by default; unknown status / layer no longer crashes the page; `employee_surveys` also selects the answers |
+| Look | Checked in a browser, light and dark, also with a made-up 200-day audit table that has one FAIL and 900 lost rows. A real FAIL has not occurred yet |
+
+### 6.2 `gold_client_engagement` (Li, 2026-12-13)
 
 Run with `spark-submit` in local mode on copies of the Silver events. Expected values are SQL totals taken directly from
 `silver_crm_events`; the job was run twice on each set.

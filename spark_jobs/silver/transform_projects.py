@@ -12,7 +12,16 @@ import argparse
 from pyspark import StorageLevel
 from pyspark.sql import Column, SparkSession, Window
 from pyspark.sql import functions as F
+from pyspark.sql.types import (
+    DateType,
+    DoubleType,
+    StringType,
+    StructField,
+    StructType,
+    TimestampType,
+)
 
+from dq.checks import check_expected_schema
 from dq.framework import check_not_null, enforce_dq_gate, write_audit_results
 from spark_jobs.common.io import (
     BATCH_DATE_COL,
@@ -26,6 +35,18 @@ from spark_jobs.silver.crm_checks import build_result, quarantine_ratio_result
 
 TABLE_NAME = "silver_projects"
 VALID_STATUSES = ("Planned", "Active", "Completed", "OnHold")
+
+SILVER_PROJECTS_SCHEMA = StructType(
+    [
+        StructField("project_id", StringType()),
+        StructField("client_id", StringType()),
+        StructField("budget_eur", DoubleType()),
+        StructField("status", StringType()),
+        StructField(BATCH_DATE_COL, DateType()),
+        StructField("_ingested_at", TimestampType()),
+        StructField("_silver_updated_at", TimestampType()),
+    ]
+)
 
 
 def _clean_str(column_name: str) -> Column:
@@ -132,6 +153,7 @@ def run(
                 **info,
             ),
             quarantine_ratio_result(quarantined_count, read_count, **info),
+            check_expected_schema(valid, SILVER_PROJECTS_SCHEMA, layer="silver", **info),
         ]
 
         replace_partition(spark, quarantine, quarantine_path, batch_date)
