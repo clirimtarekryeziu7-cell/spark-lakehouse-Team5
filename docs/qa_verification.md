@@ -26,7 +26,7 @@
 | Reporting | View 4 (Pipeline & Data Quality) | Hnin | Done — checked on the 14-day audit table |
 | Reporting | View 1 (Finance & Project Profitability) | Cli | Built; smoke-tested (`tests/test_reporting_finance.py`) and checked on the 14-day real data |
 | Reporting | View 3 (CRM Client Engagement) | Li | |
-| Docs | `architecture.md` §1 diagram & §7, README | _TBD_ | |
+| Docs | `architecture.md` §1 diagram, §2, §6 & §7, README | Hnin | Written; `gold_client_engagement` and view 3 to be added (Li) |
 | Bonus | Churn model (ROC-AUC + feature importance) | Hnin | Not started |
 
 ---

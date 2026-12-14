@@ -1,44 +1,92 @@
 # Lakehouse Architecture Design Document
 
-> **Instructions:** Complete each section below as you design and build your Medallion Lakehouse pipeline. Replace all `<!-- TODO: ... -->` placeholders with your concrete implementation choices, schema conventions, and Spark UI evidence. Refer to [`STUDENT_ASSIGNMENT.md`](./STUDENT_ASSIGNMENT.md) and [`SANITY_CHECKS.md`](./SANITY_CHECKS.md) for requirements.
+How the CorpTech lakehouse is built and why. Requirements: [`STUDENT_ASSIGNMENT.md`](./STUDENT_ASSIGNMENT.md). How to run
+it: [`runbook.md`](./runbook.md). Test results: [`qa_verification.md`](./qa_verification.md).
 
 ---
 
 ## 1. System & Medallion Architecture Diagram
 
-<!-- TODO: Expand this Mermaid diagram to reflect all 10 Bronze tables, your Silver cleansed & quarantine tables, the 5 Gold marts, DQ gates, Airflow orchestration, and the Streamlit/DuckDB reporting layer. -->
+The Airflow DAG `medallion_daily_pipeline` runs all steps from Bronze to `dq_gold_gate` as PySpark jobs for one `batch_date`
+(`gold_client_engagement` is still an empty task). Each gate stops the run when an `ERROR` check failed, so the next layer
+never reads bad data.
 
 ```mermaid
-flowchart LR
-    Landing["Landing Zone (./data/landing)"] --> Bronze["Bronze Layer (Delta - Raw)"]
-    Bronze --> DQBronze{"DQ Bronze Gate"}
-    DQBronze --> Silver["Silver Layer (Delta - Conformed)"]
-    DQBronze --> Quarantine["Silver Quarantine (Delta)"]
-    Silver --> DQSilver{"DQ Silver Gate"}
-    DQSilver --> Gold["Gold Layer (5 Data Marts)"]
-    DQSilver --> Audit["dq_audit_results (Delta)"]
-    Gold --> DQGold{"DQ Gold Gate"}
-    DQGold --> Reporting["Reporting Layer (Streamlit + DuckDB)"]
+flowchart TD
+    files["<b>Landing Zone</b><br/>10 datasets in data/landing"]
+    sensor["<b>Airflow DAG starts</b><br/>sense_landing_files"]
+
+    subgraph bronze["Bronze · raw, as delivered"]
+        direction TB
+        b_full["<b>Full load</b><br/>clients<br/>projects<br/>survey_questions"]
+        b_daily["<b>Daily</b><br/>employees, timesheets<br/>fx_rates, invoices<br/>expenses, crm_events<br/>employee_surveys"]
+    end
+
+    g_bronze{"dq_bronze_gate"}
+
+    subgraph silver["Silver · typed, deduplicated, EUR"]
+        direction TB
+        s_crm["<b>CRM</b><br/>silver_clients<br/>silver_projects<br/>silver_crm_events"]
+        s_hr["<b>HR and eNPS</b><br/>silver_employees_scd2<br/>silver_timesheets<br/>silver_survey_responses<br/>silver_survey_answers"]
+        s_fin["<b>Finance</b><br/>silver_fx_rates_daily<br/>silver_invoices<br/>silver_expenses"]
+    end
+
+    g_silver{"dq_silver_gate"}
+
+    subgraph gold["Gold · 5 marts and 3 helper tables"]
+        direction TB
+        m_crm["<b>CRM</b><br/>gold_client_engagement<br/>(in progress)"]
+        m_hr["<b>HR and eNPS</b><br/>gold_hr_enps_analytics<br/>gold_employee_churn_features<br/>gold_hr_attrition<br/>gold_survey_comments"]
+        m_fin["<b>Finance</b><br/>gold_project_profitability<br/>gold_project_profitability_summary<br/>gold_department_finance"]
+    end
+
+    g_gold{"dq_gold_gate"}
+    quarantine[("silver_quarantine/*<br/>rejected rows<br/>+ dq_reasons")]
+    audit[("dq_audit_results<br/>check results")]
+    ui["<b>Dashboard</b><br/>Streamlit + DuckDB<br/>4 views"]
+
+    files --> sensor --> bronze --> g_bronze --> silver --> g_silver --> gold --> g_gold --> ui
+    silver -.-> quarantine
+    g_bronze -.-> audit
+    silver -.-> audit
+    gold -.-> audit
+    audit --> ui
 ```
+
+Solid lines are the data flow, dotted lines are what is written on the side. The Silver and Gold jobs write their own check
+results; `dq_silver_gate` and `dq_gold_gate` read them from `dq_audit_results` (§7.1).
 
 ---
 
 ## 2. Storage Format & Partitioning Strategy
 
-<!-- TODO: Document your Delta Lake directory structure, partitioning keys, and idempotent write strategy (e.g., overwrite vs. replaceWhere / Delta MERGE / delete+append by _batch_date). -->
+Every table is a Delta table under `lakehouse/<layer>/<table>`. There are three ways to write. With each of them, running a
+date again gives the same data (apart from timestamps, run ids and the random `comment_id`):
+
+1. **Replace one partition** with `replaceWhere`: Bronze daily tables, Silver facts and most quarantine tables (by
+   `_batch_date`), churn features (by `snapshot_wave`). One Delta commit, so a reader sees the old or the new partition,
+   never half of it.
+2. **Rebuild the whole table** and overwrite it: full-load tables, `silver_employees_scd2` with its quarantine, and the
+   other Gold tables. They are computed again from all their input, so no MERGE is needed.
+3. **Delete and append**: `dq_audit_results` (per date, layer and table) and `silver_quarantine/clients`. These are two
+   commits, so a reader can miss the rows for a moment.
+
+We partition by `_batch_date` because every re-run, backfill and holdout day works on exactly one date. The Gold tables built
+so far are small (the largest, `gold_survey_comments`, has 8,103 rows for wave 1), so partitions would only create small
+files. `gold_client_engagement` will be larger (about 188,000 rows for 200 days).
 
 | Layer | Path Pattern | Partition Column(s) | Write / Idempotency Strategy |
 | :--- | :--- | :--- | :--- |
 | **Bronze (Full Load)** | `lakehouse/bronze/<table>` | None | Overwrite snapshot |
 | **Bronze (Daily Batch)** | `lakehouse/bronze/<table>` | `_batch_date` | Atomic `overwrite` + `replaceWhere _batch_date = DATE '<d>'` (`spark_jobs/common/io.py::replace_partition`). If an optional landing file is absent (weekend `fx_rates`, non-wave `employee_surveys`) the run is a no-op and Bronze is left untouched — a vanished/wiped landing file never erases raw history (a WARN is logged if Bronze already holds that date). A missing mandatory file fails the job. Withdrawing a delivered partition is a deliberate manual step (runbook §7). |
-| **Silver** | `lakehouse/silver/<table>` | <!-- TODO --> | <!-- TODO --> |
+| **Silver** | `lakehouse/silver/<table>` | `_batch_date` for daily facts, none for dimensions | Facts: replace one date. Dimensions and history: rebuild and overwrite. Always after the `ERROR` checks pass. CRM tables: §2.2 |
 | ↳ `silver_employees_scd2` | `lakehouse/silver/silver_employees_scd2` | None | Full recompute from all Bronze snapshots + overwrite, after the ERROR checks pass (§3). Quarantine `silver_quarantine/employees` is rebuilt with it (partitioned by `_batch_date`). |
 | ↳ `silver_timesheets` | `lakehouse/silver/silver_timesheets` | `_batch_date` | Per batch: dedup + validate, ERROR checks, then `replace_partition` for `silver_quarantine/timesheets` and Silver (two commits; if the second fails, re-run the date). Quarantine rows keep the Bronze values after trimming (blank → NULL); the raw row stays in Bronze. Needs `silver_employees_scd2` (termination check) and `silver_projects` (`unknown_project_id`: a timesheet on a project Silver quarantined is quarantined too) first. |
 | ↳ `silver_survey_responses`, `silver_survey_answers` | `lakehouse/silver/silver_survey_*` | `_batch_date` | Per batch (`transform_surveys.py`): ERROR checks, then `replace_partition` for both quarantine tables (`silver_quarantine/survey_responses`, `/survey_answers`) and both Silver tables (4 commits; if one fails, re-run the date). Non-wave dates clear their (empty) partitions. Needs `silver_employees_scd2` first (`unknown_emp_id`). Before the first wave (no Bronze table yet) the job is a no-op and writes no audit rows. Quarantine rows keep the Bronze values after trimming. **For Gold:** answers carry `survey_date` (and `survey_wave`), so filter or place them in time on that. Never inner-join them to responses: a response quarantined only for its eNPS value keeps its valid answers, which have no parent row in Silver (99 answers over the 200 days). **Upgrade:** a `silver_survey_answers` table built before `survey_date` existed rejects the new column. Re-run every loaded date once with `--conf spark.databricks.delta.schema.autoMerge.enabled=true`; until a date is re-run, its `survey_date` is NULL. |
 | ↳ `silver_fx_rates_daily` | `lakehouse/silver/silver_fx_rates_daily` | `_batch_date` | Per batch: one row per currency pair for the batch date (calendar spine + forward-fill from rates dated on or before it), DQ gate, then `replace_partition`. Quarantine `silver_quarantine/fx_rates`. |
 | ↳ `silver_expenses`, `silver_invoices` | `lakehouse/silver/silver_<table>` | `_batch_date` | Per batch: validate, dedup, EUR conversion, quarantine + audit, DQ gate, then `replace_partition` for Silver. Quarantine `silver_quarantine/expenses`, `silver_quarantine/invoices`. Run by `transform_invoices_expenses.py` (expenses first). Need `silver_fx_rates_daily`; invoices also need `silver_projects`. |
 | **Silver Quarantine** | `lakehouse/silver_quarantine/<table>` | `_batch_date` | Atomic `replaceWhere` on `_batch_date` via `spark_jobs/common/io.py::replace_partition` (an empty batch clears the partition in the same commit). The reference `transform_clients.py` still uses delete + append; new Silver jobs should use the helper. |
-| **Gold** | `lakehouse/gold/<table>` | <!-- TODO --> | <!-- TODO --> |
+| **Gold** | `lakehouse/gold/<table>` | None (churn features: `snapshot_wave`) | Rebuilt from all of Silver and overwritten after the `ERROR` checks pass (churn features: one wave replaced) |
 | ↳ `gold_department_finance` | `lakehouse/gold/gold_department_finance` | None | Rebuilt from all of `silver_expenses`, `silver_timesheets` and `silver_employees_scd2` and overwritten after its DQ gate passes (re-running any date gives the same table). Headcount, billable hours, available hours (active employee-weekdays × 8, up to the latest `_batch_date` in `silver_timesheets` — not the run's `batch_date`, so re-running an old date gives the same numbers — and never from an employee's `termination_date` on) and `billable_utilization_pct` are department-level and repeat on each category row; NULL for a month with no HR data. Headcount counts everyone active in the department on any day of the month, so an employee who moved department counts in both (1,203 vs 1,200 employees on the 1–14 Jan 2026 slice); the HR view uses headcount on the first survey day instead. Weekend hours count as billable but weekends add no capacity, so utilization can exceed 100%. |
 | ↳ `gold_project_profitability`, `gold_project_profitability_summary` | `lakehouse/gold/gold_project_profitability[_summary]` | None | Grain `(project_id, year_month)` and `project_id`. Rebuilt from all of `silver_invoices` (month of `issued_date`), `silver_timesheets` (month of `work_date`), `silver_employees_scd2` and `silver_projects`; both overwritten after one DQ gate. Labour cost uses the rate of the SCD2 version valid on the day: `ts.emp_id = emp.emp_id AND ts.work_date BETWEEN emp.valid_from AND emp.valid_to` (`spark_jobs/gold/labor.py`). A month with only revenue or only labour still gets a row (the missing side is 0). `gross_margin_pct` is NULL unless net revenue is at least 1 cent: with zero or negative net revenue (credit notes only) the ratio would show a loss as a profit, so the EUR margin is the figure to read. `budget_utilization_pct` is NULL when the budget is missing or ≤ 0. Two writes (monthly, then summary): if the second fails, re-run the date. |
 | ↳ `gold_hr_enps_analytics`, `gold_hr_attrition`, `gold_survey_comments` | `lakehouse/gold/<table>` | None | Full recompute from Silver + overwrite, after the ERROR checks pass (small tables; any re-run gives the same result for the same Silver, except the random `comment_id`). Before the first survey wave (no survey rows in Silver, and none in Bronze up to the `batch_date`) the job is a no-op and writes no audit rows; if only Silver is missing it fails. See §2.3. |
@@ -123,13 +171,6 @@ Note: with only the 14-day slice, wave 1 looks complete on Jan 14, so the churn 
 
 ## 3. SCD Type 2 Design (`silver_employees_scd2`)
 
-<!-- TODO: Document your SCD Type 2 design in detail:
-1. Interval convention: Closed `[valid_from, valid_to]` vs. Half-open `[valid_from, valid_to)` and what sentinel value (e.g. `9999-12-31` or `NULL`) is used for `is_current = true`.
-2. Tracked attributes (`department`, `role`, `hourly_rate_eur`, `is_active`, `termination_date`, `churn_type`).
-3. How consecutive snapshots without attribute changes are collapsed or skipped.
-4. Exact point-in-time join predicate used in `gold_project_profitability` when joining `silver_timesheets` on `work_date`.
--->
-
 Job: `spark_jobs/silver/transform_employees_scd2.py` (owner: Hnin). Output: `lakehouse/silver/silver_employees_scd2`
 (unpartitioned, schema constant `SILVER_EMPLOYEES_SCD2_SCHEMA`).
 
@@ -179,7 +220,11 @@ Job: `spark_jobs/silver/transform_employees_scd2.py` (owner: Hnin). Output: `lak
 
 ## 4. Near-Duplicate Tie-Breaker Policy
 
-<!-- TODO: Document your deterministic tie-breaker rule (`Window.partitionBy(id).orderBy(...)`) for resolving exact and near-duplicates in `timesheets` (`ts_id`), `expenses` (`exp_id`), and `employee_surveys` (`survey_id`). Explain why it is deterministic across re-runs. -->
+The datasets below (and `invoices`, `fx_rates`) use one pattern: `row_number()` over
+`Window.partitionBy(<business key>).orderBy(<rule>)`, keep row 1 and send the other copies to quarantine. The result is the
+same on every re-run because the last sort key is a hash of the source row: two rows can only tie if they are identical, and
+then it does not matter which one wins. `silver_projects` and `silver_crm_events` sort by all their source columns instead,
+with the same effect (§2.2).
 
 | Dataset | Business Key | Tie-Breaker Ordering Rule | Rationale |
 | :--- | :--- | :--- | :--- |
@@ -269,12 +314,31 @@ Gold aggregation).
 
 ## 6. Data Quality & Quarantine Architecture
 
-<!-- TODO: List all Hard (`severity = ERROR`) and Soft (`severity = WARN`) checks implemented across Bronze, Silver, and Gold, along with quarantine routing rules and threshold justifications. -->
-
 `table_name` in `dq_audit_results` is the output table's name for every check a job writes, quarantine checks
 included (e.g. `silver_timesheets`, not `timesheets`), so the DQ dashboard shows one row per table.
 `quarantine_ratio` is every quarantined row (rule violations and duplicate copies) ÷ the rows the job read for the
 batch (§4.3 wording); tables with duplicates also report them separately as `duplicate_rate`.
+
+**Hard and soft checks.** An `ERROR` check means the table would be wrong (missing key, duplicate key, lost rows, missing
+rate). Silver and Gold jobs write the result to `dq_audit_results` and stop before they publish the table, so the last good
+version stays. Bronze is already written when its gate runs; that gate stops Silver from reading it. A `WARN` check means the
+data is usable but somebody should look. The table is published and the warning shows on dashboard view 4.
+
+**Quarantine routing.** A row that breaks a rule goes to `silver_quarantine/<table>` with all its reasons in `dq_reasons`.
+`row_reconciliation` (`ERROR`) checks that no source row is lost between Bronze and the split into valid and quarantined
+rows. For FX rates and employees, "valid" means the source rows before they are filled forward or collapsed into versions.
+For survey answers it covers the answers of the kept responses; answers of a duplicate response stay in its quarantined row.
+
+**Why these limits.** Rates were measured on the 200 landing days unless noted.
+
+| Limit | Value | Reason |
+| :--- | :--- | :--- |
+| `quarantine_ratio` | > 8% → `WARN` | Set by the assignment (§4.3). It counts duplicates, so `expenses` (about 9% duplicates) and `timesheets` (about 27% quarantined on the 14 days: the 6,342 invalid `ts_id`s from `SANITY_CHECKS.md`, 19.2% of all distinct ids, plus 3,317 extra copies) warn on most days. That is a property of the source, and a warning does not stop the run |
+| `duplicate_rate`, HR and surveys | > 5% → `WARN` | Our choice. `timesheets` (about 9% extra copies) are above it on almost every day, surveys on about half of the survey days. It shows the share of duplicates separately from rule violations |
+| `duplicate_rate`, Finance | > 15% → `WARN` | `expenses` have about 9% duplicates by design, between 4.0% and 14.9% a day. 15% is just above the highest normal day |
+| `missing_written_comments` | > 5% → `WARN` | Blank comments are valid. About 0.8% are blank on the 14 days, so 5% points to a delivery problem |
+| Counts of unusual rows (e.g. unknown employee, key in two batches) | > 0 → `WARN` | Each one is worth a look, but the table is still correct |
+| Keys, schema, reconciliation | > 0 → `ERROR` | One wrong key or lost row already makes a total wrong |
 
 | Layer | Table | Check Name | Severity | Rule / Threshold | Action on Failure |
 | :--- | :--- | :--- | :---: | :--- | :--- |
@@ -365,7 +429,6 @@ batch (§4.3 wording); tables with duplicates also report them separately as `du
 | Gold | `gold_survey_comments` | `expected_schema`, `not_null_comment_text`, `unique_comment_id`, `comment_reconciliation` | `ERROR` | Schema; text present; one row per comment; every Silver comment reaches Gold | Fail task |
 | Gold | `gold_employee_churn_features_wave_<n>` | same checks as `gold_employee_churn_features` | – | Audit name of a churn run for a later wave (`--cutoff-wave n`). The audit writer replaces all rows of a table and batch date, so under one name it would delete the results of wave 1 | A failed `ERROR` check fails the manual job; `dq_gold_gate` ignores it |
 | Gold | all four | `row_count` | `INFO` | Rows written | Log only |
-| <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> |
 
 ---
 
@@ -399,5 +462,19 @@ sense_landing_files
 
 ### 7.2 Reporting
 
-<!-- TODO: Gold mart refresh pattern and how DuckDB reads Delta tables in Streamlit. -->
-`refresh_reporting_layer` does nothing: the dashboard reads the live Delta tables, so there is no copy to refresh.
+The dashboard is a Streamlit app (`reporting/app.py`) with a start page and four views, one file each in
+`reporting/views/`. It reads only Gold tables and `dq_audit_results`.
+
+- **Reading Delta:** `reporting/db.py` opens an in-memory DuckDB connection for each query and reads the tables with
+  `delta_scan(...)`. Each query sees the last complete Delta commit, also while a job is writing. The audit table is
+  written in two commits, so the checks of one table can be missing on view 4 for a moment. Filter values are passed as query parameters. The container mounts the lakehouse read-only.
+- **Refresh:** `refresh_reporting_layer` does nothing, because there is no copy to refresh. A view shows new data on the
+  next click; views 2 and 4 keep their tables for up to 60 seconds.
+- **Errors:** a missing table gives a "Not built yet" message, and an error in one view does not affect the other tabs.
+
+| View | Main KPIs and their definition |
+| :--- | :--- |
+| 1. Finance & Project Profitability | Net revenue = invoices + credit notes (negative amounts), in EUR. Labour cost = hours × the hourly rate valid on the work date. Gross margin = net revenue − labour cost. Budget burn = labour cost of the selected months ÷ project budget. Billable utilization = billable hours ÷ available hours |
+| 2. HR, Attrition & eNPS Pulse | eNPS = % promoters − % detractors. Attrition = leavers within 90 days of the first survey day ÷ headcount on that day. Driver scores Q02–Q10 on a scale from 1 to 5 (§2.3) |
+| 3. CRM Client Engagement | In progress: events per client tier and type, traffic share of `VIP_CORP_001`, API latency, critical tickets |
+| 4. Pipeline & Data Quality Health | Quarantine rate = quarantined rows (with duplicates) ÷ rows read by Silver, daily sources only. Checks passed = `PASS` ÷ all checks without the `INFO` row counts. Run history per table and day |
