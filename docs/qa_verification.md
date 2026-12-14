@@ -23,8 +23,8 @@
 | DQ | DQ gate tasks (`dq_bronze_gate`, `dq_silver_gate`, `dq_gold_gate`) wiring | _TBD_ | |
 | Orchestration | DAG wiring, backfill idempotency | _TBD_ | |
 | Reporting | View 2 (HR, Attrition & eNPS) | Hnin | Not started |
-| Reporting | View 4 (Pipeline & Data Quality) | Hnin | Not started |
-| Reporting | View 1 (Finance & Project Profitability) | Cli | Built; smoke-tested (`tests/test_reporting_finance.py`) |
+| Reporting | View 4 (Pipeline & Data Quality) | Hnin | Done — checked on the 14-day audit table |
+| Reporting | View 1 (Finance & Project Profitability) | Cli | Built; smoke-tested (`tests/test_reporting_finance.py`) and checked on the 14-day real data |
 | Reporting | View 3 (CRM Client Engagement) | Li | |
 | Docs | `architecture.md` §1 diagram & §7, README | _TBD_ | |
 | Bonus | Churn model (ROC-AUC + feature importance) | Hnin | Not started |
@@ -414,6 +414,10 @@ So no event had an unknown client, a badly typed numeric value or a missing payl
 | :--- | :--- |
 | `tests/test_crm_events_pipeline.py` | Payload typing, client join, unknown client quarantined (and not winning dedup over a valid copy), badly typed and missing payload fields (WARN, row kept), quarantine reasons (malformed, missing client, bad type / timestamp / payload, duplicate `event_id`), deterministic tie, raw timestamp kept, no row lost, audit rows, re-run idempotency |
 | `tests/test_silver_projects.py` | Typing, quarantine reasons (unknown client, bad budget / status, missing id, duplicate), audit rows, re-run idempotency |
+| `tests/test_silver_schema_gate.py` | A failed `expected_schema` check keeps the published `silver_clients` / `silver_projects` unchanged |
+
+Since `expected_schema` was added to `silver_clients`, `silver_projects` and `silver_crm_events` (2026-12-13), a run writes
+2, 5 and 10 audit rows respectively. The audit row counts in §5.1 and §5.2 are from runs made before that.
 
 ### 5.4 Skew evidence
 Method, before/after metrics, limits and Spark UI screenshots: [`architecture.md` §5](./architecture.md).
@@ -426,6 +430,22 @@ Method, before/after metrics, limits and Spark UI screenshots: [`architecture.md
 
 ## 6. Gold, Orchestration & Reporting
 _Owners to fill._
+
+### Dashboard view 4: Pipeline & Data Quality Health (Hnin)
+`reporting/views/dq_health.py`, checked 2026-12-13 on the 14-day local `dq_audit_results` (Finance Silver not run locally).
+The numbers below were recomputed with DuckDB on 2026-12-14 (at `dda7dd2`), from the Bronze and quarantine tables and not only from
+the audit table: all equal. Before that update the page showed 80,862 rows and 847 checks. The extra 15,600 rows are
+employees: `transform_employees_scd2` was re-run for Jan 1–13, because its older runs had written no `quarantine_ratio`.
+The extra 67 checks come from that run (39) and from re-running `transform_surveys` after the PR #9 fixes (28).
+
+| Check | Result |
+| :--- | :--- |
+| Quarantine rate, daily sources | 10.1% = 9,702 / 96,462 rows with a Silver quarantine result (of 108,158 ingested; the other 11,696 are Finance, not run locally) |
+| `timesheets` / `employee_surveys` | 26.6% (9,657 / 36,368) / 5.7% (45 / 787) |
+| Checks passed, warnings, failures | 96.7% of 914, 30, 0 (after the 98 rows that older local runs had left under old table names were deleted) |
+| Tests | `tests/test_reporting_dq_health.py`, 13 passed: rows add up to the ingested rows, lost or extra rows in Silver are an error, findings, run history, last 30 days by default, days that never ran stay blank, filters, unknown status or layer |
+| PR #12 review | Fixed: lost rows separated from rows without a quarantine result (0 lost in the 14 days); ✓ for passed and blue instead of green, so the statuses differ for color-blind readers; last 30 days by default; unknown status / layer no longer crashes the page; `employee_surveys` also selects the answers |
+| Look | Checked in a browser, light and dark, also with a made-up 200-day audit table that has one FAIL and 900 lost rows. A real FAIL has not occurred yet |
 
 ## 7. Full 200-day backfill & holdout readiness
 _To fill after the full backfill._ HR targets from SANITY_CHECKS (200 days): **1,399** SCD2 versions, **113**

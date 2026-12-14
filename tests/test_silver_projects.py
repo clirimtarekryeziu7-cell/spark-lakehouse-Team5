@@ -64,5 +64,6 @@ def test_silver_projects_quarantine_dedup_audit_and_idempotency(spark, tmp_path:
         "unknown_client_id",
     ]
     audit = read("dq", "dq_audit_results").filter("table_name = 'silver_projects'").collect()
-    assert len(audit) == 4
+    assert len(audit) == 5
+    assert {r["status"] for r in audit if r["check_name"] == "expected_schema"} == {"PASS"}
     assert {r["run_id"] for r in audit} == {"test-run-2"}

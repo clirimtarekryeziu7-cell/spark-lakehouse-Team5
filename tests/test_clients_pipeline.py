@@ -133,10 +133,13 @@ def test_transform_clients_silver_quarantine_dq_audit_and_idempotency(
     assert [f.dataType for f in audit_df.schema.fields] == [
         f.dataType for f in DQ_AUDIT_SCHEMA.fields
     ]
-    assert audit_df.count() == 1
-    audit_row = audit_df.first()
+    assert {(r["check_name"], r["status"]) for r in audit_df.collect()} == {
+        ("not_null_client_id", "PASS"),
+        ("expected_schema", "PASS"),
+    }
+    assert audit_df.count() == 2
+    audit_row = audit_df.filter("check_name = 'not_null_client_id'").first()
     assert audit_row["run_id"] == "test-run-2"
-    assert audit_row["check_name"] == "not_null_client_id"
     assert audit_row["status"] == "PASS"
     assert audit_row["failed_count"] == 0
     assert audit_row["total_count"] == 2
