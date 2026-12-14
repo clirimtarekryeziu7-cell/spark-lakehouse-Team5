@@ -55,6 +55,13 @@ def test_failed_error_check_stops_even_for_a_table_that_is_not_listed():
     assert _problems(rows, ["silver_crm_events"]) == ["silver_new.unique_id failed (3/10)"]
 
 
+def test_failed_manual_run_for_a_later_churn_wave_does_not_stop_the_dag():
+    rows = [_result(CHURN_TABLE), _result(f"{CHURN_TABLE}_wave_2", "unique_id", "FAIL")]
+    assert _problems(rows, [CHURN_TABLE]) == []
+    rows.append(_result(CHURN_TABLE, "unique_id", "FAIL"))  # wave 1 is built by the DAG
+    assert _problems(rows, [CHURN_TABLE]) == [f"{CHURN_TABLE}.unique_id failed (3/10)"]
+
+
 def test_table_without_results_stops():
     assert _problems([], ["silver_crm_events"]) == ["silver_crm_events: no DQ results"]
 

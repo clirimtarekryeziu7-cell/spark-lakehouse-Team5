@@ -11,7 +11,7 @@ date or rebuilds its whole table, so clearing or re-running a date never adds du
 - Keep the DAG paused and use `airflow dags backfill` (runbook section 4): there are no landing
   files for today's date, so a scheduled run would only wait for them and fail.
 
-Still a placeholder: `gold_project_profitability` (PR #11) and `gold_client_engagement`.
+Still a placeholder: `gold_client_engagement`.
 """
 
 from __future__ import annotations
@@ -128,26 +128,13 @@ with DAG(
     )
 
     with TaskGroup(group_id="gold_marts") as gold_marts:
-        # TODO: Replace placeholders with parallel Gold mart PySpark tasks.
-        gold_project_profitability = BashOperator(
-            task_id="gold_project_profitability",
-            bash_command=(
-                'spark-submit --master "${SPARK_MASTER_URL:-spark://spark-master:7077}" '
-                "/opt/workspace/spark_jobs/gold/build_project_profitability.py "
-                '--batch-date "{{ ds }}" --run-id "{{ run_id }}"'
-            ),
-        )
-        gold_department_finance = BashOperator(
-            task_id="gold_department_finance",
-            bash_command=(
-                'spark-submit --master "${SPARK_MASTER_URL:-spark://spark-master:7077}" '
-                "/opt/workspace/spark_jobs/gold/build_department_finance.py "
-                '--batch-date "{{ ds }}" --run-id "{{ run_id }}"'
-            ),
-        )
-        gold_client_engagement_todo = EmptyOperator(task_id="gold_client_engagement_todo")
+        # Builds `gold_project_profitability_summary` as well.
+        _spark_job("gold_project_profitability", "gold/build_project_profitability.py")
+        _spark_job("gold_department_finance", "gold/build_department_finance.py")
+        # TODO (Li): replace with the real job and add its table to `dq_layer_gate.EXPECTED_TABLES`.
+        EmptyOperator(task_id="gold_client_engagement_todo")
         # The four HR marts do nothing before the first survey wave (2026-01-09). Churn features are
-        # cut after wave 1; score later waves by hand with `--cutoff-wave 2` (runbook section 4).
+        # cut after wave 1; build later waves by hand with `--cutoff-wave 2` (runbook section 4).
         for name in (
             "hr_enps_analytics",
             "employee_churn_features",

@@ -91,7 +91,8 @@ docker compose exec spark-master spark-submit \
 ```bash
 docker compose run --rm spark-master pytest -v
 
-# DAG structure tests need Airflow, so CI and the Spark container skip them
+# DAG structure tests need Airflow and its database, so CI and the Spark container skip them
+docker compose up -d postgres
 docker compose run --rm --no-deps airflow-scheduler \
   bash -c "pytest -p no:cacheprovider /opt/workspace/tests/test_dag_structure.py"
 ```
@@ -117,8 +118,10 @@ docker compose exec airflow-scheduler airflow dags backfill medallion_daily_pipe
 once per task. At that speed 200 dates would take more than 4 days. <!-- TODO: full 200-day backfill: method,
 commands and time (not run yet). -->
 
-**Churn features after wave 2:** the DAG builds wave 1. For wave 2 run `build_employee_churn_features.py` by hand
-(section 3) with `--cutoff-wave 2`.
+**Churn features for wave 2:** the DAG builds wave 1. For wave 2 run `build_employee_churn_features.py` by hand
+(section 3) with `--cutoff-wave 2` and the last loaded date as `--batch-date`. Wait until 2026-05-28 is loaded: before
+that, the label is still NULL for everyone who has not left. Its checks are stored as
+`gold_employee_churn_features_wave_2`. If one fails, the job stops, but the DAG's Gold gate ignores it: fix the cause and run the job again by hand with the same `--batch-date`.
 
 **Holdout (`2026-07-20` to `2026-09-27`):** same command with those dates, on top of the 200 days. In an empty
 lakehouse wave 1 is missing and no churn features are built.

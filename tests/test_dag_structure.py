@@ -1,7 +1,9 @@
 """DAG loads and runs its tasks in the right order.
 
-Airflow is not a project dependency, so CI skips this file. Run it in the Airflow image:
+Airflow is not a project dependency, so CI skips this file. Run it in the Airflow image,
+which needs its database:
 
+    docker compose up -d postgres
     docker compose run --rm --no-deps airflow-scheduler \
         bash -c "pytest -p no:cacheprovider /opt/workspace/tests/test_dag_structure.py"
 """

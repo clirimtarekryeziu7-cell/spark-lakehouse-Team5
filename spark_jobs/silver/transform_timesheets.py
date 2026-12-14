@@ -23,7 +23,7 @@ Per `batch_date` (the 200-day data has no `ts_id` in more than one daily batch, 
    employees / projects (> 0) and `ts_id`s already in another Silver batch (> 0) as WARN;
    `row_count` INFO.
 
-Requires `silver_employees_scd2` and `silver_projects` first. (DAG wiring is still to do: Phase 5.)
+Requires `silver_employees_scd2` and `silver_projects` first.
 """
 
 from __future__ import annotations

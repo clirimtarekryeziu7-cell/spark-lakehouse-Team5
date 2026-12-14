@@ -8,7 +8,8 @@ batch date and fails when
 - a required check is missing (`REQUIRED_CHECKS`: SCD2 intervals, no NULL EUR amounts);
 - `silver_clients` or `silver_projects` is empty (`NON_EMPTY`): every fact row would then be
   quarantined as unknown, which is only a WARN;
-- any ERROR check failed.
+- any ERROR check failed, except in a churn run for a later wave (`--cutoff-wave 2`): that job is
+  started by hand, so re-running the DAG could not clear its failure.
 WARN results are printed and do not stop the pipeline.
 
 Survey tables and the HR Gold marts are only expected from the first survey date in Bronze on
@@ -43,7 +44,11 @@ EXPECTED_TABLES: dict[str, tuple[str, ...]] = {
         "silver_invoices",
         "silver_crm_events",
     ),
-    "gold": ("gold_department_finance",),
+    "gold": (
+        "gold_department_finance",
+        "gold_project_profitability",
+        "gold_project_profitability_summary",
+    ),
 }
 # Only once Bronze holds `employee_surveys`.
 SURVEY_TABLES: dict[str, tuple[str, ...]] = {
@@ -56,6 +61,7 @@ SURVEY_TABLES: dict[str, tuple[str, ...]] = {
     ),
 }
 CHURN_TABLE, CHURN_WAVE = "gold_employee_churn_features", 1
+MANUAL_PREFIX = f"{CHURN_TABLE}_wave_"  # audit name of later waves, not built by the DAG
 # Full-load dimension -> the check whose `total_count` is its number of rows.
 NON_EMPTY = {"silver_clients": "not_null_client_id", "silver_projects": "not_null_project_id"}
 REQUIRED_CHECKS: dict[str, tuple[str, ...]] = {
@@ -95,7 +101,9 @@ def find_problems(
     problems += [
         f"{r['table_name']}.{r['check_name']} failed ({r['failed_count']}/{r['total_count']})"
         for r in rows
-        if r["severity"] == "ERROR" and r["status"] != "PASS"
+        if r["severity"] == "ERROR"
+        and r["status"] != "PASS"
+        and not r["table_name"].startswith(MANUAL_PREFIX)
     ]
     return problems
 
