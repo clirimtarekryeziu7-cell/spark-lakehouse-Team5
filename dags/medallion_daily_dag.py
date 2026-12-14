@@ -10,8 +10,6 @@ date or rebuilds its whole table, so clearing or re-running a date never adds du
   Docker worker also has only 2 cores, which the first job takes. The graph itself is parallel.
 - Keep the DAG paused and use `airflow dags backfill` (runbook section 4): there are no landing
   files for today's date, so a scheduled run would only wait for them and fail.
-
-Still a placeholder: `gold_client_engagement`.
 """
 
 from __future__ import annotations
@@ -131,8 +129,7 @@ with DAG(
         # Builds `gold_project_profitability_summary` as well.
         _spark_job("gold_project_profitability", "gold/build_project_profitability.py")
         _spark_job("gold_department_finance", "gold/build_department_finance.py")
-        # TODO (Li): replace with the real job and add its table to `dq_layer_gate.EXPECTED_TABLES`.
-        EmptyOperator(task_id="gold_client_engagement_todo")
+        _spark_job("gold_client_engagement", "gold/build_client_engagement.py")
         # The four HR marts do nothing before the first survey wave (2026-01-09). Churn features are
         # cut after wave 1; build later waves by hand with `--cutoff-wave 2` (runbook section 4).
         for name in (

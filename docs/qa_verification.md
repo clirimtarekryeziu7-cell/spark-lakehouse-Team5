@@ -19,13 +19,13 @@
 | Gold | `gold_hr_enps_analytics`, `gold_employee_churn_features` (+ `gold_hr_attrition`, `gold_survey_comments`) | Hnin | Done — verified on 14-day slice; attrition and churn labels need the 200-day run (§7, pending) |
 | Gold | `gold_project_profitability` (+ `_summary`) | Cli | Done — verified on 14-day slice in Docker (§4.3); 200-day run pending |
 | Gold | `gold_department_finance` | Cli | Done — incl. headcount & utilization, verified on 14-day slice in Docker (§4.3); 200-day run pending |
-| Gold | `gold_client_engagement` | Li | |
+| Gold | `gold_client_engagement` | Li | Done — verified on 14-day slice and 200 days (§6.3) |
 | DQ | DQ gate tasks (`dq_bronze_gate`, `dq_silver_gate`, `dq_gold_gate`) wiring | Hnin | Done — §6.2 |
-| Orchestration | DAG wiring, backfill idempotency | Hnin | Wired except `gold_client_engagement`; verified on Jan 8–10, before `gold_project_profitability` was added (§6.2); 200-day backfill pending (§7) |
-| Reporting | View 2 (HR, Attrition & eNPS) | Hnin | Not started |
+| Orchestration | DAG wiring, backfill idempotency | Hnin | All jobs wired; verified on Jan 8–10, before `gold_project_profitability` and `gold_client_engagement` were added (§6.2); 200-day backfill pending (§7) |
+| Reporting | View 2 (HR, Attrition & eNPS) | Hnin | Done — checked on the 14-day slice; attrition charts need the 200-day run |
 | Reporting | View 4 (Pipeline & Data Quality) | Hnin | Done — checked on the 14-day audit table |
 | Reporting | View 1 (Finance & Project Profitability) | Cli | Built; smoke-tested (`tests/test_reporting_finance.py`) and checked on the 14-day real data |
-| Reporting | View 3 (CRM Client Engagement) | Li | |
+| Reporting | View 3 (CRM Client Engagement) | Li | Done — tested (`tests/test_reporting_crm.py`) and checked on the 14-day data |
 | Docs | `architecture.md` §1 diagram & §7, README | _TBD_ | |
 | Bonus | Churn model (ROC-AUC + feature importance) | Hnin | Not started |
 
@@ -408,16 +408,19 @@ So no event had an unknown client, a badly typed numeric value or a missing payl
 
 ### 5.3 Tests
 
-`docker compose run --rm spark-master pytest -q`: 25 passed.
+Last run 2026-12-14: `docker compose run --rm spark-master pytest -q --ignore=tests/test_reporting_dq_health.py`:
+166 passed, 2 skipped (no Streamlit in the Spark image). The ignored file needs pandas, which the image does not have;
+the reporting tests are run with `uv run pytest tests/test_reporting_*.py`.
 
 | Test | Covers |
 | :--- | :--- |
-| `tests/test_crm_events_pipeline.py` | Payload typing, client join, unknown client quarantined (and not winning dedup over a valid copy), badly typed and missing payload fields (WARN, row kept), quarantine reasons (malformed, missing client, bad type / timestamp / payload, duplicate `event_id`), deterministic tie, raw timestamp kept, no row lost, audit rows, re-run idempotency |
+| `tests/test_clients_pipeline.py` | Bronze metadata, cleansing, quarantine reasons (incl. duplicate `client_id`), audit rows, re-run idempotency, DQ gate |
+| `tests/test_crm_events_pipeline.py` | Payload typing, client join, unknown client quarantined (and not winning dedup over a valid copy), badly typed and missing payload fields (WARN, row kept), quarantine reasons (malformed, missing client, bad type / timestamp / payload, duplicate `event_id`), deterministic tie, raw timestamp kept, no row lost, audit rows, re-run idempotency, failed schema check writes nothing |
 | `tests/test_silver_projects.py` | Typing, quarantine reasons (unknown client, bad budget / status, missing id, duplicate), audit rows, re-run idempotency |
 | `tests/test_silver_schema_gate.py` | A failed `expected_schema` check keeps the published `silver_clients` / `silver_projects` unchanged |
 
 Since `expected_schema` was added to `silver_clients`, `silver_projects` and `silver_crm_events` (2026-12-13), a run writes
-2, 5 and 10 audit rows respectively. The audit row counts in §5.1 and §5.2 are from runs made before that.
+5, 5 and 10 audit rows respectively. The audit row counts in §5.1 and §5.2 are from runs made before that.
 
 ### 5.4 Skew evidence
 Method, before/after metrics, limits and Spark UI screenshots: [`architecture.md` §5](./architecture.md).
@@ -426,7 +429,8 @@ Method, before/after metrics, limits and Spark UI screenshots: [`architecture.md
 - The new `silver_crm_events` schema differs from an earlier local prototype; an existing table with the old schema has
   to be removed or moved aside before the first run.
 - `silver_projects` is now available; consumers that read `bronze/projects` can switch to it.
-- Not covered here: `gold_client_engagement`, CRM reporting view and DAG wiring.
+- Not covered here: `gold_client_engagement` (§6.3) and DAG wiring (§6.2). The CRM dashboard view is
+  `reporting/views/crm.py`, tested by `tests/test_reporting_crm.py`.
 
 ## 6. Gold, Orchestration & Reporting
 
@@ -465,14 +469,31 @@ own Airflow database. Design: `docs/architecture.md` §7.1.
 | Re-run of Jan 9 after Jan 10 | 25 tasks succeeded. All 36 tables have the same row counts, `dq_audit_results` has 385 rows before and after and no duplicate check. Content is equal except `_batch_date` of the full-load tables and `total_count` of 8 Jan 9 audit rows on SCD2 / Gold tables (they now include Jan 10), all still PASS |
 | Silver gate for Jan 8 after surveys exist | Passed: 8 tables expected, survey tables not among them |
 | `gold_project_profitability` (added 2026-12-14 after PR #11) | Both Finance Gold jobs and the Gold gate run for Jan 5 with the DAG's arguments on 14 days of data, outside Airflow: the gate stops while `gold_department_finance` has no results from this run, and passes with all 3 tables (37 checks, 1 WARN) |
+| `gold_client_engagement` (added 2026-12-14 after PR #17) | The job and both gates run for Jan 3 with the DAG's arguments on 3 days of data, outside Airflow: the Gold gate stops while `gold_client_engagement` has no results from this run and passes with all 4 tables. The Silver gate also passes with the new `silver_clients` checks (PR #18) |
 | A failed task blocks the rest | In a first attempt all Bronze jobs failed (next row): 2 retries each, everything after them `upstream_failed`, nothing further ran |
 | Airflow and Spark user | Airflow ran as 50000 and the worker as 185, so no job could write. Now both are 185. Start on an empty database checked: admin user is created (with the old `airflow-init` it was not, while init still exited 0) |
 | Tests | `test_dag_landing.py` (3), `test_dq_layer_gate.py` (10), `test_dag_structure.py` (9, needs the Airflow image, skipped in CI) |
 | QA review | `lakehouse-qa-reviewer`: 1 blocker (`airflow-init`, above) and gate gaps fixed: partial re-run of Jan 1–8, empty `silver_clients` / `silver_projects`, churn features without wave 1 |
 
-Not covered: `gold_project_profitability` in a real Airflow run, `gold_client_engagement`, native Linux, and a gate stopping a real Airflow
+Not covered: `gold_project_profitability` and `gold_client_engagement` in a real Airflow run, native Linux, and a gate stopping a real Airflow
 run on bad data (only tested in pytest). The run was made before PR #14 (clients are checked before they are written,
-`expected_schema` for the CRM tables) and the PR #13 review fixes (same HR Gold rows on the 14 days, 16 more audit rows).
+`expected_schema` for the CRM tables), the PR #13 review fixes (same HR Gold rows on the 14 days, 16 more audit rows) and PR #18 (`silver_clients`: duplicates go to
+quarantine, 3 more audit rows).
+
+### Dashboard view 2: HR, Attrition & eNPS Pulse (Hnin)
+`reporting/views/hr_enps.py`, checked 2026-12-14 on the 14-day local Gold tables (one survey wave, 2026-01-09 to 2026-01-14).
+
+| Check | Result |
+| :--- | :--- |
+| Company tiles | eNPS −66.0, 742 respondents, headcount 1,200; the same as `gold_hr_enps_analytics` above |
+| eNPS by department | Engineering −71.1, Finance −67.2, Data −66.4, Consulting −65.5, Sales −59.0, Operations −57.1 |
+| Recomputed with plain SQL | Group eNPS, respondents, driver averages and headcounts for every department × work mode selection, plus the comment counts: 1,232 values, 0 different (before the PR #15 review, so including the seniority groups that filters no longer offer) |
+| Small groups | No group has to be hidden on the 14 days. Smallest ones the page offers: seniority 32 respondents, department × work mode 14 respondents and 24 employees, department × compa-ratio 18 employees. To check again after the 200-day run |
+| Attrition | 0 leavers, shown as "not final yet" because the 90 days end on 2026-04-08. The charts and the change since the previous wave were only checked with made-up data; real numbers need the 200-day run |
+| Comments | 8,103 comments with 128 different texts (per question), so identical texts are shown once with a count |
+| Tests | `tests/test_reporting_hr_enps.py`, 16 passed: eNPS and driver averages from counts, hidden small groups, no seniority or compa-ratio groups with filters that would reveal them, comment scores with their scale, attrition rates, change since the previous wave, filters, text search, empty tables |
+| PR #15 review (Li) | Fixed: groups of fewer than 5 people could be calculated by comparing filter settings. Every result the page offers was written as an equation and solved for the small groups (14 days): before, 14 seniority groups and 3 compa-ratio groups could be calculated; now 0. The average score of a comment no longer changes with the filters, because two filtered averages gave the score of single comments. Also added: response rate, "so far" while the 90 days are open, attrition groups with headcount when nobody has left, company eNPS next to a filtered result, one scale per comment score |
+| Look | Checked in a browser, light and dark, also with made-up second-wave data |
 
 ### Dashboard view 4: Pipeline & Data Quality Health (Hnin)
 `reporting/views/dq_health.py`, checked 2026-12-13 on the 14-day local `dq_audit_results` (Finance Silver not run locally).
@@ -489,6 +510,30 @@ The extra 67 checks come from that run (39) and from re-running `transform_surve
 | Tests | `tests/test_reporting_dq_health.py`, 13 passed: rows add up to the ingested rows, lost or extra rows in Silver are an error, findings, run history, last 30 days by default, days that never ran stay blank, filters, unknown status or layer |
 | PR #12 review | Fixed: lost rows separated from rows without a quarantine result (0 lost in the 14 days); ✓ for passed and blue instead of green, so the statuses differ for color-blind readers; last 30 days by default; unknown status / layer no longer crashes the page; `employee_surveys` also selects the answers |
 | Look | Checked in a browser, light and dark, also with a made-up 200-day audit table that has one FAIL and 900 lost rows. A real FAIL has not occurred yet |
+
+### 6.3 `gold_client_engagement` (Li, 2026-12-13)
+
+Run with `spark-submit` in local mode on copies of the Silver events. Expected values are SQL totals taken directly from
+`silver_crm_events`; the job was run twice on each set.
+
+| Check | 14 days | 200 days |
+| :--- | ---: | ---: |
+| `SUM(event_count)` = Silver rows | 42,507 ✅ | 601,497 ✅ |
+| Gold rows = distinct grains in Silver | 13,225 ✅ | 188,326 ✅ |
+| `VIP_CORP_001` events | 19,151 ✅ | 270,855 ✅ |
+| Critical support tickets | 1,694 ✅ | 23,918 ✅ |
+| Open pipeline ARR delta, latest state per opportunity (EUR) | 115,900,181.32 ✅ | 1,190,042,358.81 ✅ |
+| HTTP 429 `api_call` events | 622 ✅ | 8,411 ✅ |
+| Grains whose p95 latency differs from Silver | 0 ✅ | 0 ✅ |
+| Weighted API latency (ms) | 422.38 ✅ | 420.74 ✅ |
+| Second run: identical rows | ✅ | ✅ |
+
+Adding up every open-stage event instead would give 150,735,658.85 EUR (14 days) and 2,211,549,152.14 EUR (200
+days), because an opportunity is counted once per event. Over the 200 days, 60,453 renewal events belong to 32,556
+`(client_id, opportunity_id)` pairs, and no pair ever has more than one stage (only the amount differs).
+
+Tests: `tests/test_gold_client_engagement.py`, 4 passed: metrics per grain, re-run and audit rows, and a failed gate
+(empty source, NULL `client_id`) that leaves the published table unchanged.
 
 ## 7. Full 200-day backfill & holdout readiness
 _To fill after the full backfill._ HR targets from SANITY_CHECKS (200 days): **1,399** SCD2 versions, **113**

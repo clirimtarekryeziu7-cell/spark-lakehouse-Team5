@@ -18,7 +18,6 @@ import pytest
 pytest.importorskip("airflow")
 
 from airflow.models import DagBag  # noqa: E402
-from airflow.operators.empty import EmptyOperator  # noqa: E402
 
 from spark_jobs.common.dq_layer_gate import EXPECTED_TABLES, SURVEY_TABLES  # noqa: E402
 
@@ -77,11 +76,7 @@ def test_every_job_gets_the_logical_date_and_exists(dag):
 
 
 def test_gold_gate_expects_every_wired_mart(dag):
-    wired = {
-        t.label
-        for t in dag.tasks
-        if t.task_id.startswith("gold_marts.") and not isinstance(t, EmptyOperator)
-    }
+    wired = {t.label for t in dag.tasks if t.task_id.startswith("gold_marts.")}
     # One task may build more than one table, so the gate may list extra ones.
     assert wired <= set(EXPECTED_TABLES["gold"] + SURVEY_TABLES["gold"])
 
