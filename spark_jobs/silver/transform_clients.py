@@ -4,7 +4,8 @@ Demonstrates:
 - String normalization and domain validation
 - Quarantine routing (`silver_quarantine/clients`) with `dq_reasons: array<string>`
   and idempotent `_batch_date` partition replacement
-- Deterministic deduplication (`Window.partitionBy(...).orderBy(...)`)
+- Deterministic deduplication (`Window.partitionBy(...).orderBy(...)`); extra copies of a
+  `client_id` are quarantined as `duplicate_client_id`, so no row is lost
 - Emitting structured `DQCheckResult`s to `dq/dq_audit_results` and enforcing
   the hard DQ gate before Silver is written
 """
@@ -19,13 +20,14 @@ from pyspark.sql import Column, DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
 from pyspark.sql.types import DateType, StringType, StructField, StructType, TimestampType
 
-from dq.checks import check_expected_schema
+from dq.checks import check_expected_schema, check_unique_key
 from dq.framework import check_not_null, enforce_dq_gate, write_audit_results
 from spark_jobs.common.spark_session import (
     get_lakehouse_root,
     get_spark_session,
     join_path,
 )
+from spark_jobs.silver.crm_checks import build_result, quarantine_ratio_result
 
 VALID_CLIENT_TIERS = ("Standard", "Silver", "Gold", "Enterprise")
 
@@ -83,18 +85,28 @@ def transform_clients(
         "dq_reasons", F.filter(reason_exprs, lambda reason: reason.isNotNull())
     )
 
-    quarantine_df = evaluated_df.filter(F.size("dq_reasons") > 0)
-
-    dedup_window = Window.partitionBy("client_id").orderBy(
+    # Deterministic dedup among valid rows; extra copies are quarantined, not dropped.
+    passed = F.size("dq_reasons") == 0
+    dedup_window = Window.partitionBy("client_id", passed).orderBy(
         F.col("_ingested_at").desc(),
         F.col("client_name").asc(),
+        F.col("tier").asc(),
     )
-    valid_df = (
-        evaluated_df.filter(F.size("dq_reasons") == 0)
-        .drop("dq_reasons")
-        .withColumn("_rn", F.row_number().over(dedup_window))
-        .filter(F.col("_rn") == 1)
+    checked_df = (
+        evaluated_df.withColumn("_rn", F.row_number().over(dedup_window))
+        .withColumn(
+            "dq_reasons",
+            F.when(passed & (F.col("_rn") > 1), F.array(F.lit("duplicate_client_id"))).otherwise(
+                F.col("dq_reasons")
+            ),
+        )
         .drop("_rn")
+    )
+
+    quarantine_df = checked_df.filter(F.size("dq_reasons") > 0)
+    valid_df = (
+        checked_df.filter(F.size("dq_reasons") == 0)
+        .drop("dq_reasons")
         .withColumn("_silver_updated_at", F.current_timestamp())
     )
 
@@ -117,15 +129,26 @@ def transform_clients(
         )
 
     # Data Quality checks & audit persistence.
+    read_count = bronze_df.count()
+    valid_count = valid_df.count()
+    quarantined_count = quarantine_df.count()
     info = {
         "run_id": resolved_run_id,
         "batch_date": batch_date,
-        "layer": "silver",
         "table_name": "silver_clients",
     }
     results = [
-        check_not_null(valid_df, "client_id", severity="ERROR", **info),
-        check_expected_schema(valid_df, SILVER_CLIENTS_SCHEMA, **info),
+        check_not_null(valid_df, "client_id", severity="ERROR", layer="silver", **info),
+        check_unique_key(valid_df, ["client_id"], layer="silver", **info),
+        build_result(
+            "row_reconciliation",
+            "ERROR",
+            abs(read_count - valid_count - quarantined_count),
+            read_count,
+            **info,
+        ),
+        quarantine_ratio_result(quarantined_count, read_count, **info),
+        check_expected_schema(valid_df, SILVER_CLIENTS_SCHEMA, layer="silver", **info),
     ]
     write_audit_results(spark, results, audit_path)
     enforce_dq_gate(results)  # before the write: a failed gate leaves Silver as it was
