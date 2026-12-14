@@ -43,6 +43,7 @@ from spark_jobs.gold.hr_common import (
     data_through,
     departures,
     employees_as_of,
+    not_empty_checks,
     surveys_ready,
     wave_windows,
     with_compa_ratio,
@@ -133,22 +134,35 @@ def run(
     batch_date = validate_batch_date(batch_date)
     lakehouse = get_lakehouse_root(lakehouse_root)
     resolved_run_id = run_id or f"manual-{batch_date}-{uuid.uuid4().hex[:8]}"
-    if not surveys_ready(spark, lakehouse):
+    if not surveys_ready(spark, lakehouse, batch_date):
         logger.info(
             "%s batch_date=%s: no survey wave yet; nothing to build.", TABLE_NAME, batch_date
         )
         return {"rows": 0}
     load = lambda *p: spark.read.format("delta").load(join_path(lakehouse, *p))  # noqa: E731
 
-    gold = build(
-        load("silver", "silver_survey_responses"),
-        load("silver", "silver_employees_scd2"),
-        data_through(load("silver", "silver_timesheets")),
-    ).cache()
+    responses = load("silver", "silver_survey_responses")
+    scd2 = load("silver", "silver_employees_scd2")
+    timesheets = load("silver", "silver_timesheets")
+    gold = build(responses, scd2, data_through(timesheets)).cache()
     try:
         rows = gold.count()
         common = dict(run_id=resolved_run_id, batch_date=batch_date, layer="gold")
         results = [
+            *not_empty_checks(
+                {"responses": responses, "employees": scd2, "timesheets": timesheets},
+                table_name=TABLE_NAME,
+                **common,
+            ),
+            # Also when the inputs have rows but nobody is active on any wave's first day.
+            check_rate(
+                int(rows == 0),
+                1,
+                check_name="output_not_empty",
+                severity="ERROR",
+                table_name=TABLE_NAME,
+                **common,
+            ),
             check_expected_schema(gold, GOLD_HR_ATTRITION_SCHEMA, table_name=TABLE_NAME, **common),
             check_unique_key(gold, CELL, table_name=TABLE_NAME, **common),
             check_rate(

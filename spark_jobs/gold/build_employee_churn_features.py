@@ -4,8 +4,9 @@ Grain: `(emp_id, snapshot_wave)`. One snapshot per survey wave (`--cutoff-wave`,
 
 - **Cut-off** = the day after the wave's last `survey_date` (wave 1 = Jan 9–16 -> day 17,
   2026-01-17). **As-of date** = cut-off − 1. Every feature uses only data dated before the
-  cut-off, so wave 1 rows train/validate on the 200 days and later waves can be scored
-  out-of-time on the holdout.
+  cut-off. Train and validate on wave 1. The 70-day holdout has no surveys, and the labels of
+  waves 1 and 2 both end inside the 200 days, so neither is an out-of-time test on the holdout.
+  How churn is evaluated there is an open team decision (`docs/architecture.md` §2.3).
 - **Population** = employees active on the as-of date (SCD2 version valid that day).
 - **Features** (as of the as-of date): `department`, `seniority_level`, `work_mode`,
   `distance_km`, `manager_id`, `hourly_rate_eur`, `compa_ratio` (rate ÷ median rate of active
@@ -19,6 +20,12 @@ Grain: `(emp_id, snapshot_wave)`. One snapshot per survey wave (`--cutoff-wave`,
   (the population was active on the as-of date, so this is the 90-day window), 0 if not,
   **NULL while those 90 days aren't fully in the data** (`label_observed`, from the latest
   `silver_timesheets` batch, not the run's `batch_date`), so "unobserved" is never "stayed".
+
+An employee with two responses in the wave counts once, with the latest one known at the cut-off.
+
+Audit rows: wave 1 under `gold_employee_churn_features`, later waves under
+`gold_employee_churn_features_wave_<n>`. The audit writer replaces all rows of a table and batch
+date, so with one name a run for wave 2 would delete the results of wave 1.
 
 Writes `gold/gold_employee_churn_features` partitioned by `snapshot_wave` (atomic replaceWhere
 on that wave). A wave that isn't in Silver yet (or no survey table at all) is a no-op.
@@ -55,6 +62,8 @@ from spark_jobs.gold.hr_common import (
     data_through,
     departures,
     employees_as_of,
+    not_empty_checks,
+    one_survey_per_wave,
     surveys_ready,
     wave_windows,
     with_compa_ratio,
@@ -98,6 +107,44 @@ GOLD_EMPLOYEE_CHURN_FEATURES_SCHEMA = StructType(
 )
 
 
+def audit_name(wave: int) -> str:
+    """`table_name` in the audit table (see the module doc)."""
+    return TABLE_NAME if wave == 1 else f"{TABLE_NAME}_wave_{wave}"
+
+
+def feature_leaks(gold: DataFrame, timesheets: DataFrame, responses: DataFrame) -> int:
+    """Rows whose features hold more than was known on their own `as_of_date`.
+
+    Recomputed from Silver without the filters of `build`: hours worked and delivered by the as-of
+    date, and whether a response with this score was given and delivered by then.
+    """
+    keys = gold.select("emp_id", "as_of_date")
+    known_by = lambda c: F.greatest(c, "_batch_date") <= F.col("as_of_date")  # noqa: E731
+    hours = (
+        timesheets.join(keys, "emp_id")
+        .filter(known_by("work_date"))
+        .groupBy("emp_id")
+        .agg(F.sum("hours").alias("_known_hours"))
+    )
+    scores = (
+        responses.join(keys, "emp_id")
+        .filter(known_by("survey_date"))
+        .select("emp_id", F.col("survey_wave").alias("snapshot_wave"), "enps_score")
+        .distinct()
+        .withColumn("_known", F.lit(True))
+    )
+    return (
+        gold.join(hours, "emp_id", "left")
+        .join(scores, ["emp_id", "snapshot_wave", "enps_score"], "left")
+        .filter(
+            (F.col("as_of_date") >= F.col("cutoff_date"))
+            | (F.col("total_hours") > F.coalesce("_known_hours", F.lit(0.0)) + 0.01)
+            | (F.col("enps_score").isNotNull() & F.col("_known").isNull())
+        )
+        .count()
+    )
+
+
 def build(
     spark: SparkSession,
     *,
@@ -133,21 +180,17 @@ def build(
         )
     )
 
-    wave_resp = responses.filter(
-        (F.col("survey_wave") == wave) & (F.col("survey_date") < cutoff) & delivered
-    ).select("emp_id", "enps_score", "enps_category")
+    # Filter first, then pick one survey per employee: one delivered later must not replace it.
+    known = (F.col("survey_wave") == wave) & (F.col("survey_date") < cutoff) & delivered
+    known_responses, known_answers = one_survey_per_wave(
+        responses.filter(known), answers.filter(known)
+    )
+    wave_resp = known_responses.select("emp_id", "enps_score", "enps_category")
     wave_answers = (
-        answers.filter(
-            (F.col("survey_wave") == wave)
-            & (F.col("survey_date") < cutoff)
-            & delivered
-            & F.col("question_id").isin(*DRIVER_QUESTIONS)
-        )
+        known_answers.filter(F.col("question_id").isin(*DRIVER_QUESTIONS))
         .groupBy("emp_id")
         .pivot("question_id", list(DRIVER_QUESTIONS))
-        # One answer per (employee, question) normally; max() keeps it deterministic if not
-        # (the unique (emp_id, snapshot_wave) check fails on duplicate responses anyway).
-        .agg(F.max("numeric_score"))
+        .agg(F.max("numeric_score"))  # one row per (employee, question)
     )
     for q in DRIVER_QUESTIONS:
         wave_answers = wave_answers.withColumnRenamed(q, f"{q.lower()}_score")
@@ -212,7 +255,7 @@ def run(
     batch_date = validate_batch_date(batch_date)
     lakehouse = get_lakehouse_root(lakehouse_root)
     resolved_run_id = run_id or f"manual-{batch_date}-{uuid.uuid4().hex[:8]}"
-    if not surveys_ready(spark, lakehouse):
+    if not surveys_ready(spark, lakehouse, batch_date):
         logger.info(
             "%s batch_date=%s: no survey wave yet; nothing to build.", TABLE_NAME, batch_date
         )
@@ -220,7 +263,24 @@ def run(
     load = lambda *p: spark.read.format("delta").load(join_path(lakehouse, *p))  # noqa: E731
     target = join_path(lakehouse, "gold", TABLE_NAME)
 
+    audit_path = join_path(lakehouse, "dq", "dq_audit_results")
+    common = dict(
+        run_id=resolved_run_id,
+        batch_date=batch_date,
+        layer="gold",
+        table_name=audit_name(cutoff_wave),
+    )
     responses = load("silver", "silver_survey_responses")
+    scd2 = load("silver", "silver_employees_scd2")
+    timesheets = load("silver", "silver_timesheets")
+    answers = load("silver", "silver_survey_answers")
+    inputs = not_empty_checks(
+        {"responses": responses, "answers": answers, "employees": scd2, "timesheets": timesheets},
+        **common,
+    )
+    if any(r.status == "FAIL" for r in inputs):  # else an empty table looks like "no wave yet"
+        write_audit_results(spark, inputs, audit_path)
+        enforce_dq_gate(inputs)
     window = wave_windows(responses).filter(F.col("survey_wave") == cutoff_wave).first()
     if window is None:
         logger.info("Wave %s not in silver_survey_responses yet; nothing to build.", cutoff_wave)
@@ -228,9 +288,6 @@ def run(
     cutoff_date = F.date_add(F.lit(window["wave_end"]), 1)
     cutoff_iso = spark.range(1).select(cutoff_date.cast("string")).first()[0]
 
-    scd2 = load("silver", "silver_employees_scd2")
-    timesheets = load("silver", "silver_timesheets")
-    answers = load("silver", "silver_survey_answers")
     gold = build(
         spark,
         wave=cutoff_wave,
@@ -255,23 +312,23 @@ def run(
         )
         # Leakage is prevented by construction (every input is filtered `< cut-off`, attributes
         # come from the version valid on the as-of date); the test suite proves it by adding
-        # post-cut-off data and checking that no feature changes. This guard catches a broken
-        # cut-off / as-of computation.
-        leaked = gold.filter(F.col("as_of_date") >= F.col("cutoff_date")).count()
-        common = dict(run_id=resolved_run_id, batch_date=batch_date, layer="gold")
+        # post-cut-off data and checking that no feature changes. This check recomputes the
+        # hours and eNPS known on the as-of date, so it fails if a filter is lost.
+        leaked = feature_leaks(gold, timesheets, responses)
         rows = gold.count()
         results = [
-            check_expected_schema(
-                gold, GOLD_EMPLOYEE_CHURN_FEATURES_SCHEMA, table_name=TABLE_NAME, **common
+            *inputs,
+            check_rate(
+                int(rows == 0), 1, check_name="output_not_empty", severity="ERROR", **common
             ),
-            check_not_null(gold, "emp_id", table_name=TABLE_NAME, **common),
-            check_unique_key(gold, ["emp_id", "snapshot_wave"], table_name=TABLE_NAME, **common),
+            check_expected_schema(gold, GOLD_EMPLOYEE_CHURN_FEATURES_SCHEMA, **common),
+            check_not_null(gold, "emp_id", **common),
+            check_unique_key(gold, ["emp_id", "snapshot_wave"], **common),
             check_rate(
                 abs(rows - active),
                 active,
                 check_name="population_reconciliation",
                 severity="ERROR",
-                table_name=TABLE_NAME,
                 **common,
             ),
             check_rate(
@@ -279,19 +336,17 @@ def run(
                 rows,
                 check_name="no_feature_leakage",
                 severity="ERROR",
-                table_name=TABLE_NAME,
                 **common,
             ),
             check_rate(
                 gold.filter(F.col("compa_ratio").isNull()).count(),
                 rows,
                 check_name="compa_ratio_not_null",
-                table_name=TABLE_NAME,
                 **common,
             ),
-            row_count_record(gold, table_name=TABLE_NAME, **common),
+            row_count_record(gold, **common),
         ]
-        write_audit_results(spark, results, join_path(lakehouse, "dq", "dq_audit_results"))
+        write_audit_results(spark, results, audit_path)
         enforce_dq_gate(results)
 
         writer = gold.write.format("delta").partitionBy("snapshot_wave").mode("overwrite")

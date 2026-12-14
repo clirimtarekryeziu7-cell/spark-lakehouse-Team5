@@ -7,7 +7,8 @@ Before the first survey wave the job is a no-op.
 Metrics (definitions in `spark_jobs/gold/hr_common.py` and `docs/architecture.md` §2.3):
 - `respondent_count`, `promoter_count`, `passive_count`, `detractor_count` and `enps_score`
   = (% promoters − % detractors) × 100, from valid `silver_survey_responses`. Each respondent is
-  placed in the cell of the employee version valid on their `survey_date`.
+  placed in the cell of the employee version valid on their `survey_date`. An employee with two
+  responses in a wave counts once, with the latest (`hr_common.one_survey_per_wave`; WARN).
 - `avg_q02` … `avg_q10`: mean `numeric_score` per driver question over valid
   `silver_survey_answers` (incl. answers whose response was quarantined only for its eNPS value),
   cell taken on the answer's `survey_date`; `n_q02` … `n_q10` = answers behind
@@ -50,6 +51,9 @@ from spark_jobs.gold.hr_common import (
     departures,
     employees_as_of,
     enps_from_counts,
+    not_empty_checks,
+    one_survey_per_wave,
+    repeat_respondents,
     surveys_ready,
     wave_windows,
 )
@@ -152,10 +156,16 @@ def attrition_metrics(waves: DataFrame, scd2: DataFrame) -> DataFrame:
 
 
 def build(
-    responses: DataFrame, answers: DataFrame, scd2: DataFrame, through: str | None
+    responses: DataFrame,
+    answers: DataFrame,
+    scd2: DataFrame,
+    waves: DataFrame,
+    through: str | None,
 ) -> DataFrame:
-    """`through` = last day with data (`hr_common.data_through`); drives the completeness flag."""
-    waves = wave_windows(responses)
+    """`waves` = `wave_windows` of all responses, as in the other marts.
+
+    `through` = last day with data (`hr_common.data_through`); drives the completeness flag.
+    """
     cells = (
         attrition_metrics(waves, scd2)
         .join(survey_metrics(responses, scd2), CELL, "full_outer")
@@ -224,7 +234,7 @@ def run(
     batch_date = validate_batch_date(batch_date)
     lakehouse = get_lakehouse_root(lakehouse_root)
     resolved_run_id = run_id or f"manual-{batch_date}-{uuid.uuid4().hex[:8]}"
-    if not surveys_ready(spark, lakehouse):
+    if not surveys_ready(spark, lakehouse, batch_date):
         logger.info(
             "%s batch_date=%s: no survey wave yet; nothing to build.", TABLE_NAME, batch_date
         )
@@ -234,26 +244,34 @@ def run(
     responses = load("silver", "silver_survey_responses")
     answers = load("silver", "silver_survey_answers")
     scd2 = load("silver", "silver_employees_scd2")
-    through = data_through(load("silver", "silver_timesheets"))
-    gold = build(responses, answers, scd2, through).cache()
+    timesheets = load("silver", "silver_timesheets")
+    through = data_through(timesheets)
+    common = dict(run_id=resolved_run_id, batch_date=batch_date, layer="gold")
+    inputs = not_empty_checks(
+        {"responses": responses, "answers": answers, "employees": scd2, "timesheets": timesheets},
+        table_name=TABLE_NAME,
+        **common,
+    )
+    repeated = repeat_respondents(responses, answers)
+    waves = wave_windows(responses)
+    # Counted on the raw table, so a mistake in `one_survey_per_wave` shows up as well.
+    respondents_in = responses.select("emp_id", "survey_wave").distinct().count()
+    responses, answers = one_survey_per_wave(responses, answers)
+    gold = build(responses, answers, scd2, waves, through).cache()
     try:
-        respondents_in = responses.count()
         respondents_out = gold.agg(F.coalesce(F.sum("respondent_count"), F.lit(0))).first()[0]
         drivers_in = answers.filter(F.col("question_id").isin(*DRIVER_QUESTIONS)).count()
         drivers_out = gold.agg(
             F.coalesce(sum(F.sum(f"n_{q.lower()}") for q in DRIVER_QUESTIONS), F.lit(0))
         ).first()[0]
-        repeat_respondents = (
-            responses.groupBy("emp_id", "survey_wave").count().filter("count > 1").count()
-        )
-        common = dict(run_id=resolved_run_id, batch_date=batch_date, layer="gold")
         results = [
+            *inputs,
             check_expected_schema(
                 gold, GOLD_HR_ENPS_ANALYTICS_SCHEMA, table_name=TABLE_NAME, **common
             ),
             check_not_null(gold, "survey_wave", table_name=TABLE_NAME, **common),
             check_unique_key(gold, CELL, table_name=TABLE_NAME, **common),
-            # Every valid response must land in exactly one cell (needs an SCD2 version).
+            # Every respondent must land in exactly one cell (needs an SCD2 version).
             check_rate(
                 abs(respondents_in - int(respondents_out)),
                 respondents_in,
@@ -271,12 +289,11 @@ def run(
                 table_name=TABLE_NAME,
                 **common,
             ),
-            # Silver only WARNs on this; here it would double-count respondents.
+            # Only the latest survey is used; WARN so that it is visible.
             check_rate(
-                repeat_respondents,
+                repeated,
                 respondents_in,
                 check_name="one_response_per_emp_per_wave",
-                severity="ERROR",
                 table_name=TABLE_NAME,
                 **common,
             ),

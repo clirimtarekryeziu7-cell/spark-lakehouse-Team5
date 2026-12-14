@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from dq.framework import DQGateFailedError
 from spark_jobs.common.spark_session import join_path
 from spark_jobs.gold import (
     build_employee_churn_features,
@@ -475,11 +476,32 @@ def test_before_first_wave_is_a_no_op(spark, tmp_path: Path) -> None:
     assert not (root / "dq").exists()
 
     # Bronze has surveys but the Silver job never ran: that is an error, not a no-op.
-    spark.createDataFrame([("SRV-1",)], "survey_id string").write.format("delta").save(
-        join_path(str(root), "bronze", "employee_surveys")
-    )
+    _bronze_surveys_on_jan_9(spark, root)
     for job in GOLD_JOBS:
         with pytest.raises(FileNotFoundError, match="run transform_surveys"):
+            job.run(spark, "2026-01-09", lakehouse_root=str(root))
+
+
+def _bronze_surveys_on_jan_9(spark, root: Path) -> None:
+    spark.createDataFrame(
+        [("SRV-1", d("2026-01-09"))], "survey_id string, _batch_date date"
+    ).write.format("delta").save(join_path(str(root), "bronze", "employee_surveys"))
+
+
+def test_bronze_loaded_ahead_of_silver_is_a_no_op_until_the_wave(spark, tmp_path: Path) -> None:
+    # All of Bronze first, then Silver day by day: transform_surveys leaves empty tables on Jan 1-8.
+    root = tmp_path / "lakehouse"
+    _write(spark, root, "silver_employees_scd2", SCD2, SILVER_EMPLOYEES_SCD2_SCHEMA)
+    _write(spark, root, "silver_timesheets", TIMESHEETS, SILVER_TIMESHEETS_SCHEMA)
+    _write(spark, root, "silver_survey_responses", [], SILVER_SURVEY_RESPONSES_SCHEMA)
+    _write(spark, root, "silver_survey_answers", [], SILVER_SURVEY_ANSWERS_SCHEMA)
+    _bronze_surveys_on_jan_9(spark, root)
+    for job in GOLD_JOBS:
+        assert job.run(spark, "2026-01-08", lakehouse_root=str(root))["rows"] == 0
+    assert not (root / "gold").exists()
+    assert not (root / "dq").exists()
+    for job in GOLD_JOBS:  # from the wave on, an empty Silver table is an error
+        with pytest.raises(DQGateFailedError, match="input_not_empty_responses"):
             job.run(spark, "2026-01-09", lakehouse_root=str(root))
 
 
@@ -552,3 +574,177 @@ def test_rerun_is_idempotent(spark, lakehouse: Path) -> None:
 
     for job in GOLD_JOBS:
         assert snapshot(job) == snapshot(job)
+
+
+def _audit(spark, root: Path) -> dict:
+    df = spark.read.format("delta").load(join_path(str(root), "dq", "dq_audit_results"))
+    return {(r.table_name, r.check_name): (r.severity, r.status) for r in df.collect()}
+
+
+def _repeat_survey(spark, root: Path, **delivered) -> None:
+    """E1 answers wave 1 again on Jan 10: detractor instead of promoter, Q02 = 1 instead of 5."""
+    again = {"survey_id": "SRV-20260110-1-E1b", **delivered}
+    _write(
+        spark,
+        root,
+        "silver_survey_responses",
+        RESPONSES + [response("E1", 1, "2026-01-10", 3, comment="changed my mind") | again],
+        SILVER_SURVEY_RESPONSES_SCHEMA,
+    )
+    _write(
+        spark,
+        root,
+        "silver_survey_answers",
+        ANSWERS + [answer("E1", 1, "2026-01-10", "Q02", 1, "worse now") | again],
+        SILVER_SURVEY_ANSWERS_SCHEMA,
+    )
+
+
+def test_second_survey_in_a_wave_counts_once(spark, lakehouse: Path) -> None:
+    _repeat_survey(spark, lakehouse)
+    counts = build_hr_enps_analytics.run(spark, "2026-03-02", lakehouse_root=str(lakehouse))
+    assert counts["respondents"] == 4  # as without the second survey
+    cell = (
+        _gold(spark, lakehouse, "gold_hr_enps_analytics")
+        .filter("department = 'Data' AND work_mode = 'Remote' AND survey_wave = 1")
+        .first()
+    )
+    # Only the latest survey: not the average of both, and not Q05 of the first one.
+    assert (cell.respondent_count, cell.enps_score) == (1, -100.0)
+    assert (cell.n_q02, cell.avg_q02, cell.n_q05) == (1, 1.0, 0)
+    repeat = ("gold_hr_enps_analytics", "one_response_per_emp_per_wave")
+    assert _audit(spark, lakehouse)[repeat] == ("WARN", "WARN")
+
+    build_survey_comments.run(spark, "2026-03-02", lakehouse_root=str(lakehouse))
+    texts = {r.comment_text for r in _gold(spark, lakehouse, "gold_survey_comments").collect()}
+    assert texts == {"changed my mind", "worse now", "too much overtime", "exhausted"}
+
+    build_employee_churn_features.run(spark, "2026-03-02", lakehouse_root=str(lakehouse))
+    e1 = _gold(spark, lakehouse, "gold_employee_churn_features").filter("emp_id = 'E1'").collect()
+    assert [(r.enps_score, r.q02_score, r.q05_score) for r in e1] == [(3, 1.0, None)]
+
+
+def test_second_survey_delivered_after_the_cutoff_keeps_the_first(spark, lakehouse: Path) -> None:
+    _repeat_survey(spark, lakehouse, _batch_date=d("2026-01-12"))  # cut-off = Jan 11
+    build_employee_churn_features.run(spark, "2026-03-02", lakehouse_root=str(lakehouse))
+    e1 = _gold(spark, lakehouse, "gold_employee_churn_features").filter("emp_id = 'E1'").first()
+    assert (e1.enps_score, e1.q02_score, e1.q05_score) == (10, 5.0, 4.0)
+
+
+def test_same_survey_in_two_batches_counts_once(spark, lakehouse: Path) -> None:
+    # Silver dedups within a batch only, so a file delivered twice gives every row twice.
+    later = {"_batch_date": d("2026-03-05")}
+    _write(
+        spark,
+        lakehouse,
+        "silver_survey_responses",
+        RESPONSES + [r | later for r in RESPONSES],
+        SILVER_SURVEY_RESPONSES_SCHEMA,
+    )
+    _write(
+        spark,
+        lakehouse,
+        "silver_survey_answers",
+        ANSWERS + [a | later for a in ANSWERS],
+        SILVER_SURVEY_ANSWERS_SCHEMA,
+    )
+    counts = build_hr_enps_analytics.run(spark, "2026-03-05", lakehouse_root=str(lakehouse))
+    assert counts["respondents"] == 4
+    counts = build_survey_comments.run(spark, "2026-03-05", lakehouse_root=str(lakehouse))
+    assert counts == {"rows": 4}
+
+
+def test_second_survey_after_the_wave_does_not_move_the_cutoff(spark, lakehouse: Path) -> None:
+    again = {"survey_id": "SRV-20260205-1-E1b"}
+    responses = RESPONSES + [response("E1", 1, "2026-02-05", 3) | again]
+    _write(spark, lakehouse, "silver_survey_responses", responses, SILVER_SURVEY_RESPONSES_SCHEMA)
+    build_employee_churn_features.run(spark, "2026-03-02", lakehouse_root=str(lakehouse))
+    rows = _gold(spark, lakehouse, "gold_employee_churn_features").collect()
+    assert {r.cutoff_date for r in rows} == {d("2026-01-11")}
+    assert [r.enps_score for r in rows if r.emp_id == "E1"] == [10]
+
+
+def test_two_surveys_without_a_valid_response_count_once(spark, lakehouse: Path) -> None:
+    # E3's responses were both quarantined for their eNPS; only the answers reached Silver.
+    responses = [r for r in RESPONSES if r["emp_id"] != "E3"]
+    answers = [a for a in ANSWERS if a["emp_id"] != "E3"] + [
+        answer("E3", 1, "2026-01-09", "Q02", 3, None),
+        answer("E3", 1, "2026-01-10", "Q02", 5, None),
+    ]
+    _write(spark, lakehouse, "silver_survey_responses", responses, SILVER_SURVEY_RESPONSES_SCHEMA)
+    _write(spark, lakehouse, "silver_survey_answers", answers, SILVER_SURVEY_ANSWERS_SCHEMA)
+    build_hr_enps_analytics.run(spark, "2026-03-02", lakehouse_root=str(lakehouse))
+    cell = (
+        _gold(spark, lakehouse, "gold_hr_enps_analytics")
+        .filter("department = 'Data' AND work_mode = 'Hybrid' AND survey_wave = 1")
+        .first()
+    )
+    assert (cell.respondent_count, cell.n_q02, cell.avg_q02) == (0, 1, 5.0)
+    repeat = ("gold_hr_enps_analytics", "one_response_per_emp_per_wave")
+    assert _audit(spark, lakehouse)[repeat] == ("WARN", "WARN")
+
+
+@pytest.mark.parametrize("job", GOLD_JOBS, ids=lambda job: job.TABLE_NAME)
+def test_failed_gate_leaves_the_table_untouched(spark, lakehouse: Path, job) -> None:
+    def snapshot():
+        return sorted(_gold(spark, lakehouse, job.TABLE_NAME).collect(), key=str)
+
+    job.run(spark, "2026-03-02", lakehouse_root=str(lakehouse))
+    before = snapshot()
+    assert before
+    _write(spark, lakehouse, "silver_survey_responses", [], SILVER_SURVEY_RESPONSES_SCHEMA)
+    with pytest.raises(DQGateFailedError, match="input_not_empty_responses"):
+        job.run(spark, "2026-03-02", lakehouse_root=str(lakehouse))
+    assert snapshot() == before
+    audit = _audit(spark, lakehouse)
+    assert audit[(job.TABLE_NAME, "input_not_empty_responses")] == ("ERROR", "FAIL")
+
+
+def test_nobody_active_on_the_wave_fails(spark, lakehouse: Path) -> None:
+    # Inputs have rows, but the employee history starts after the waves: the mart would be empty.
+    late = [version("E1", "Data", "Remote", 50, "2026-06-01", None)]
+    _write(spark, lakehouse, "silver_employees_scd2", late, SILVER_EMPLOYEES_SCD2_SCHEMA)
+    for job in (build_hr_attrition, build_employee_churn_features):
+        with pytest.raises(DQGateFailedError, match="output_not_empty"):
+            job.run(spark, "2026-03-02", lakehouse_root=str(lakehouse))
+
+
+def test_leakage_check_finds_data_after_the_as_of_date(spark, lakehouse: Path, monkeypatch) -> None:
+    from pyspark.sql import functions as F
+
+    job = build_employee_churn_features
+    # Worked on Jan 5 (7 h) but delivered on Jan 12, after the as-of date.
+    late = dict(ts_id="T-late", emp_id="E1", project_id="P1", work_date=d("2026-01-05"), hours=7.0)
+    late["_batch_date"] = d("2026-01-12")
+    _write(spark, lakehouse, "silver_timesheets", TIMESHEETS + [late], SILVER_TIMESHEETS_SCHEMA)
+    job.run(spark, "2026-03-02", lakehouse_root=str(lakehouse))
+    gold = _gold(spark, lakehouse, job.TABLE_NAME)
+    load = lambda t: spark.read.format("delta").load(  # noqa: E731
+        join_path(str(lakehouse), "silver", t)
+    )
+    silver = load("silver_timesheets"), load("silver_survey_responses")
+    assert job.feature_leaks(gold, *silver) == 0
+    # What a lost filter would give E1: the late timesheet (12 + 7 h), or the wave-2 score.
+    is_e1 = F.col("emp_id") == "E1"
+    hours = gold.withColumn("total_hours", F.when(is_e1, 19.0).otherwise(F.col("total_hours")))
+    score = gold.withColumn("enps_score", F.when(is_e1, 9).otherwise(F.col("enps_score")))
+    assert job.feature_leaks(hours, *silver) == 1
+    assert job.feature_leaks(score, *silver) == 1
+
+    # The job itself stops on it and keeps the old partition.
+    original = job.build
+    leaky = lambda *a, **k: original(*a, **k).withColumn(  # noqa: E731
+        "total_hours", F.col("total_hours") + 100
+    )
+    monkeypatch.setattr(job, "build", leaky)
+    with pytest.raises(DQGateFailedError, match="no_feature_leakage"):
+        job.run(spark, "2026-03-02", lakehouse_root=str(lakehouse))
+    assert _gold(spark, lakehouse, job.TABLE_NAME).agg(F.max("total_hours")).first()[0] == 12.0
+
+
+def test_wave_2_run_keeps_the_audit_rows_of_wave_1(spark, lakehouse: Path) -> None:
+    job = build_employee_churn_features
+    for wave in (1, 2):
+        job.run(spark, "2026-03-05", lakehouse_root=str(lakehouse), cutoff_wave=wave)
+    tables = {table for table, _ in _audit(spark, lakehouse)}
+    assert tables == {"gold_employee_churn_features", "gold_employee_churn_features_wave_2"}

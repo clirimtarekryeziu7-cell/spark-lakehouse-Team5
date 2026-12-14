@@ -2,8 +2,9 @@
 
 All point-in-time logic lives here so the marts agree on definitions:
 
-- **Survey waves** come from `silver_survey_responses`: a wave's window is its first to last
-  `survey_date` (the wave number itself is parsed from `survey_id` in Silver).
+- **Survey waves** come from `silver_survey_responses`: a wave's window is the first to last
+  `survey_date` of the employees' first responses (the wave number itself is parsed from
+  `survey_id` in Silver).
 - **Employee attributes as of a date** come from the `silver_employees_scd2` version whose
   closed interval `[valid_from, valid_to]` contains that date. Never filter on `is_current`:
   the SCD2 table holds versions up to the latest Bronze date, so that would leak the future.
@@ -11,6 +12,8 @@ All point-in-time logic lives here so the marts agree on definitions:
 - **Attrition window** for a wave = employees active on `wave_start` who depart before
   `wave_start + 90 days` (a termination backdated before `wave_start` still counts: the person
   was in the headcount). It is *complete* once the data (`data_through`) reaches its last day.
+- **One survey per employee and wave**: Silver only WARNs when somebody has two valid responses in
+  a wave, so the marts keep the latest one (`one_survey_per_wave`) instead of counting twice.
 - **compa_ratio** = `hourly_rate_eur` / exact median `hourly_rate_eur` of the active employees
   in the same `(department, seniority_level)` on the same as-of date.
 """
@@ -21,6 +24,8 @@ from delta.tables import DeltaTable
 from pyspark.sql import Column, DataFrame, SparkSession, Window
 from pyspark.sql import functions as F
 
+from dq.checks import check_rate
+from dq.framework import DQCheckResult
 from spark_jobs.common.spark_session import join_path
 
 BATCH_DATE = "_batch_date"
@@ -37,28 +42,104 @@ COMPA_BUCKETS = (
 )
 
 
-def surveys_ready(spark: SparkSession, lakehouse: str) -> bool:
+def surveys_ready(spark: SparkSession, lakehouse: str, batch_date: str) -> bool:
     """False before the first survey wave, when the HR / eNPS marts have nothing to build.
 
-    A daily run starts with no survey table at all (first wave = Jan 9), so a missing Silver
-    table is normal as long as Bronze has none either. If Bronze does have surveys, the Silver
-    job was skipped: fail instead of silently leaving the marts unbuilt.
+    Until the first wave (Jan 9) `silver_survey_responses` is missing, or empty if Bronze was
+    loaded for later days first. Both are normal while Bronze has no surveys up to `batch_date`.
+    If it does have them, the Silver job was skipped (missing table: fail here) or its output is
+    lost (empty table: the `input_not_empty` check fails). An empty table without any Bronze
+    surveys fails that check too.
     """
-    if DeltaTable.isDeltaTable(spark, join_path(lakehouse, "silver", "silver_survey_responses")):
+    silver = join_path(lakehouse, "silver", "silver_survey_responses")
+    bronze = join_path(lakehouse, "bronze", "employee_surveys")
+    exists = DeltaTable.isDeltaTable(spark, silver)
+    if exists and not spark.read.format("delta").load(silver).isEmpty():
         return True
-    if DeltaTable.isDeltaTable(spark, join_path(lakehouse, "bronze", "employee_surveys")):
+    if not DeltaTable.isDeltaTable(spark, bronze):
+        return exists
+    due = F.col(BATCH_DATE) <= F.to_date(F.lit(batch_date))
+    if spark.read.format("delta").load(bronze).filter(due).isEmpty():
+        return False
+    if not exists:
         raise FileNotFoundError(
             "silver_survey_responses is missing but Bronze has surveys: run transform_surveys "
             "before the HR / eNPS Gold marts."
         )
-    return False
+    return True
+
+
+def not_empty_checks(inputs: dict[str, DataFrame], **common: str) -> list[DQCheckResult]:
+    """One ERROR check `input_not_empty_<table>` per Silver input.
+
+    Without it an emptied Silver table passes every other check (0 bad rows of 0) and the mart is
+    overwritten with 0 rows.
+    """
+    return [
+        check_rate(
+            int(df.isEmpty()),
+            1,
+            check_name=f"input_not_empty_{name}",
+            severity="ERROR",
+            **common,
+        )
+        for name, df in inputs.items()
+    ]
+
+
+def repeat_respondents(responses: DataFrame, answers: DataFrame) -> int:
+    """Employee-waves with more than one survey (or one survey delivered in several batches)."""
+    survey = ["emp_id", "survey_wave", "survey_id", BATCH_DATE]
+    surveys = responses.select(*survey).unionByName(answers.select(*survey)).distinct()
+    return surveys.groupBy("emp_id", "survey_wave").count().filter("count > 1").count()
+
+
+def one_survey_per_wave(responses: DataFrame, answers: DataFrame) -> tuple[DataFrame, DataFrame]:
+    """Keep one survey per `(emp_id, survey_wave)`: one response and the answers that belong to it.
+
+    - The response with the latest `submitted_at` wins (ties: later `survey_date`, later batch,
+      higher `survey_id`).
+    - Answers follow that response. If the employee has no valid response in the wave (quarantined
+      only for its eNPS), the answers of their latest survey are kept.
+    - If a `survey_id` was delivered in several batches, the answers come from the latest batch.
+
+    For features, filter to what was known at the cut-off first and call this after it: a second
+    response delivered later must not push out the first one.
+    """
+    person_wave = ["emp_id", "survey_wave"]
+    latest = Window.partitionBy(*person_wave).orderBy(
+        F.col("submitted_at").desc_nulls_last(),
+        F.col("survey_date").desc(),
+        F.col(BATCH_DATE).desc(),
+        F.col("survey_id").desc(),
+    )
+    kept = responses.withColumn("_rn", F.row_number().over(latest)).filter("_rn = 1").drop("_rn")
+
+    latest_delivery = Window.partitionBy(*person_wave).orderBy(
+        F.col("survey_date").desc(), F.col("survey_id").desc(), F.col(BATCH_DATE).desc()
+    )
+    kept_answers = (
+        answers.join(
+            kept.select(*person_wave, F.col("survey_id").alias("_kept_id")), person_wave, "left"
+        )
+        .filter(F.col("_kept_id").isNull() | (F.col("survey_id") == F.col("_kept_id")))
+        .withColumn("_survey", F.dense_rank().over(latest_delivery))  # all rows of one delivery
+        .filter("_survey = 1")
+        .select(*answers.columns)
+    )
+    return kept, kept_answers
 
 
 def wave_windows(responses: DataFrame) -> DataFrame:
-    """(survey_wave, wave_start, wave_end) from the valid survey responses."""
-    return responses.groupBy("survey_wave").agg(
-        F.min("survey_date").alias("wave_start"),
-        F.max("survey_date").alias("wave_end"),
+    """(survey_wave, wave_start, wave_end) from each employee's first response in the wave.
+
+    A second response weeks later must not stretch the wave: `wave_end` sets the churn cut-off
+    for everybody.
+    """
+    first = responses.groupBy("emp_id", "survey_wave").agg(F.min("survey_date").alias("_first"))
+    return first.groupBy("survey_wave").agg(
+        F.min("_first").alias("wave_start"),
+        F.max("_first").alias("wave_end"),
     )
 
 

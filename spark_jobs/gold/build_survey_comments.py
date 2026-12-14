@@ -3,6 +3,7 @@
 Grain: one written comment. Rows come from
 - valid `silver_survey_answers` with `has_written_comment` (per question, Q01–Q10), and
 - valid `silver_survey_responses` with an `overall_comment` (`question_id = 'OVERALL'`).
+Only the latest survey per employee and wave is used, as in the other marts.
 
 Each comment carries the filter attributes the dashboard needs: `survey_wave`, `department`,
 `seniority_level`, `work_mode` (employee version valid on the submission date), `dimension`,
@@ -51,7 +52,13 @@ from dq.checks import check_expected_schema, check_rate, check_unique_key, row_c
 from dq.framework import check_not_null, enforce_dq_gate, write_audit_results
 from spark_jobs.common.io import validate_batch_date
 from spark_jobs.common.spark_session import get_lakehouse_root, get_spark_session, join_path
-from spark_jobs.gold.hr_common import MIN_COMMENT_GROUP, employees_as_of, surveys_ready
+from spark_jobs.gold.hr_common import (
+    MIN_COMMENT_GROUP,
+    employees_as_of,
+    not_empty_checks,
+    one_survey_per_wave,
+    surveys_ready,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -157,7 +164,7 @@ def run(
     batch_date = validate_batch_date(batch_date)
     lakehouse = get_lakehouse_root(lakehouse_root)
     resolved_run_id = run_id or f"manual-{batch_date}-{uuid.uuid4().hex[:8]}"
-    if not surveys_ready(spark, lakehouse):
+    if not surveys_ready(spark, lakehouse, batch_date):
         logger.info(
             "%s batch_date=%s: no survey wave yet; nothing to build.", TABLE_NAME, batch_date
         )
@@ -166,19 +173,27 @@ def run(
 
     responses = load("silver", "silver_survey_responses")
     answers = load("silver", "silver_survey_answers")
+    scd2 = load("silver", "silver_employees_scd2")
+    common = dict(run_id=resolved_run_id, batch_date=batch_date, layer="gold")
+    inputs = not_empty_checks(
+        {"responses": responses, "answers": answers, "employees": scd2},
+        table_name=TABLE_NAME,
+        **common,
+    )
+    responses, answers = one_survey_per_wave(responses, answers)
     salt = secrets.token_hex(16)  # never stored or logged
-    gold = build(responses, answers, load("silver", "silver_employees_scd2"), salt).cache()
+    gold = build(responses, answers, scd2, salt).cache()
     try:
         rows = gold.count()
         expected = collect_comments(responses, answers).count()
-        common = dict(run_id=resolved_run_id, batch_date=batch_date, layer="gold")
         results = [
+            *inputs,
             check_expected_schema(
                 gold, GOLD_SURVEY_COMMENTS_SCHEMA, table_name=TABLE_NAME, **common
             ),
             check_not_null(gold, "comment_text", table_name=TABLE_NAME, **common),
             check_unique_key(gold, ["comment_id"], table_name=TABLE_NAME, **common),
-            # Every Silver comment must reach Gold (needs an employee version on its date).
+            # Every comment of the surveys used must reach Gold (needs an employee version then).
             check_rate(
                 abs(expected - rows),
                 expected,
