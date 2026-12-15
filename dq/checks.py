@@ -1,8 +1,7 @@
-"""Student Data Quality check skeletons.
+"""Reusable data quality checks for the Bronze, Silver and Gold jobs.
 
-TODO: Implement the full Bronze, Silver, and Gold DQ rule suite defined in
-`docs/STUDENT_ASSIGNMENT.md` (Section 4.3) and `docs/SANITY_CHECKS.md`.
-Each function should return a `DQCheckResult` from `dq.framework`.
+The rules come from `docs/STUDENT_ASSIGNMENT.md` (Section 4.3); which table uses which check is
+listed in `docs/architecture.md` §6. Each function returns a `DQCheckResult` from `dq.framework`.
 """
 
 from __future__ import annotations

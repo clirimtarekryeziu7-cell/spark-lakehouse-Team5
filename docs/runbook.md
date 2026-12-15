@@ -1,12 +1,14 @@
 # Operations Runbook
 
-> **Instructions:** Keep this runbook up to date with your verified commands, backfill procedures, and troubleshooting notes.
+How to set up, run, backfill and repair the pipeline. Design and reasons: [`architecture.md`](./architecture.md).
 
 ---
 
 ## 1. Prerequisites & Environment Setup
 
-- **Required:** Docker Desktop (with Docker Compose v2)
+- **Required:** Docker Desktop (with Docker Compose v2) with about 8 GB of memory or more. On Windows, Docker (WSL 2) gets half of
+  the RAM by default. Check it with `docker info --format "{{.MemTotal}}"` (in bytes); to raise it, set `memory=8GB` under
+  `[wsl2]` in `%UserProfile%\.wslconfig`, run `wsl --shutdown` and start Docker again.
 - **Optional (local linting / IDE support):** [`uv`](https://docs.astral.sh/uv/) (Python 3.11–3.12)
 
 1. Create your local environment file from the template:
@@ -14,7 +16,7 @@
    cp .env.example .env
    ```
    Keep `AIRFLOW_UID=185`. That is the user of the Spark containers: the Airflow task creates the table folders and
-   the Spark worker writes into them, so both need the same user. A `.env` made before this change still has `50000`:
+   the Spark worker writes into them, so both need the same user. An older `.env` may still have `50000`:
    change it, empty `./logs` (its folders belong to the old user), then `docker compose up -d`.
    On native Linux, also give that user the output folders once: `sudo chown -R 185:0 logs lakehouse`. Afterwards
    your own user needs `sudo` to change or delete files there.
@@ -218,7 +220,15 @@ Result for Jan 9 (2026-12-13): all 36 tables have the same row counts and no oth
 - **`dq_silver_gate` / `dq_gold_gate` fails:** the last line of the task log names the table and check. "only results of
   another run" means that the job did not run in this DAG run: clear its task and everything after it.
   A failed `ERROR` result of a manual run for that date also blocks the gate until the job is re-run.
-- <!-- TODO: Add any project-specific issues and fixes you encountered (e.g., weekend `fx_rates` sensor handling, Spark memory tuning, DuckDB Delta lock/refresh notes). -->
+- **A Spark job hangs at about 0% CPU** ("Initial job has not accepted any resources"): no Spark worker is running, or
+  another job uses all its cores (see http://localhost:8081). Start it with `docker compose up -d spark-worker`, or run
+  without a cluster: `docker compose run --rm --no-deps -e SPARK_MASTER_URL="local[4]" spark-master ...`. The variable
+  `SPARK_MASTER_URL` wins over `spark-submit --master`.
+- **Weekend dates have no `fx_rates` file:** this is normal. Silver fills the rate from the last weekday before it.
+- **`lakehouse/spark-events` grows to several GB:** these are only the logs for the Spark History Server. Old files can be
+  deleted. `run_backfill.py` writes none.
+- **The dashboard shows old code after a change on Windows:** keep the page open while you save, or restart it with
+  `docker compose restart reporting`.
 
 ---
 
