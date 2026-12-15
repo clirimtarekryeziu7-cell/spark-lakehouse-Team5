@@ -4,9 +4,7 @@ Grain: `(emp_id, snapshot_wave)`. One snapshot per survey wave (`--cutoff-wave`,
 
 - **Cut-off** = the day after the wave's last `survey_date` (wave 1 = Jan 9–16 -> day 17,
   2026-01-17). **As-of date** = cut-off − 1. Every feature uses only data dated before the
-  cut-off. Train and validate on wave 1. The 70-day holdout has no surveys, and the labels of
-  waves 1 and 2 both end inside the 200 days, so neither is an out-of-time test on the holdout.
-  How churn is evaluated there is an open team decision (`docs/architecture.md` §2.3).
+  cut-off. Train on wave 1 and test on a later date (see below).
 - **Population** = employees active on the as-of date (SCD2 version valid that day).
 - **Features** (as of the as-of date): `department`, `seniority_level`, `work_mode`,
   `distance_km`, `manager_id`, `hourly_rate_eur`, `compa_ratio` (rate ÷ median rate of active
@@ -21,11 +19,18 @@ Grain: `(emp_id, snapshot_wave)`. One snapshot per survey wave (`--cutoff-wave`,
   **NULL while those 90 days aren't fully in the data** (`label_observed`, from the latest
   `silver_timesheets` batch, not the run's `batch_date`), so "unobserved" is never "stayed".
 
+**Later snapshots for the model test** (`--cutoff-date 2026-04-21`): the same features as of any
+later date, with the latest survey wave that ended before it. They go to their own table
+`gold/gold_employee_churn_features_eval`, partitioned by `cutoff_date`, so the main table keeps one
+row per employee and wave. `--label-days` shortens the label window: the holdout has only 70 days,
+so it needs `--cutoff-date 2026-07-20 --label-days 70`. `label_horizon_end` shows the window.
+
 An employee with two responses in the wave counts once, with the latest one known at the cut-off.
 
 Audit rows: wave 1 under `gold_employee_churn_features`, later waves under
 `gold_employee_churn_features_wave_<n>`. The audit writer replaces all rows of a table and batch
-date, so with one name a run for wave 2 would delete the results of wave 1.
+date, so with one name a run for wave 2 would delete the results of wave 1. Later snapshots add
+`_cutoff_<date>`.
 
 Writes `gold/gold_employee_churn_features` partitioned by `snapshot_wave` (atomic replaceWhere
 on that wave). A wave that isn't in Silver yet (or no survey table at all) is a no-op.
@@ -36,6 +41,7 @@ from __future__ import annotations
 import argparse
 import logging
 import uuid
+from datetime import date, timedelta
 
 from delta.tables import DeltaTable
 from pyspark.sql import DataFrame, SparkSession
@@ -72,6 +78,7 @@ from spark_jobs.gold.hr_common import (
 logger = logging.getLogger(__name__)
 
 TABLE_NAME = "gold_employee_churn_features"
+EVAL_TABLE_NAME = f"{TABLE_NAME}_eval"
 LABEL_HORIZON_DAYS = ATTRITION_WINDOW_DAYS  # "within quarter"
 
 GOLD_EMPLOYEE_CHURN_FEATURES_SCHEMA = StructType(
@@ -107,8 +114,10 @@ GOLD_EMPLOYEE_CHURN_FEATURES_SCHEMA = StructType(
 )
 
 
-def audit_name(wave: int) -> str:
+def audit_name(wave: int, eval_cutoff: str | None = None) -> str:
     """`table_name` in the audit table (see the module doc)."""
+    if eval_cutoff:
+        return f"{TABLE_NAME}_wave_{wave}_cutoff_{eval_cutoff}"
     return TABLE_NAME if wave == 1 else f"{TABLE_NAME}_wave_{wave}"
 
 
@@ -155,6 +164,7 @@ def build(
     timesheets: DataFrame,
     responses: DataFrame,
     answers: DataFrame,
+    label_days: int = LABEL_HORIZON_DAYS,
 ) -> DataFrame:
     cutoff = F.to_date(F.lit(cutoff_date))
     as_of = F.date_sub(cutoff, 1)
@@ -195,7 +205,7 @@ def build(
     for q in DRIVER_QUESTIONS:
         wave_answers = wave_answers.withColumnRenamed(q, f"{q.lower()}_score")
 
-    horizon_end = F.date_add(cutoff, LABEL_HORIZON_DAYS - 1)  # last day of the window
+    horizon_end = F.date_add(cutoff, label_days - 1)  # last day of the window
     # The population was active on the as-of date, so any departure up to the horizon end is a
     # churn in the window (incl. a termination later backdated to before the cut-off).
     churned = F.col("departure_date") <= horizon_end
@@ -250,9 +260,21 @@ def run(
     lakehouse_root: str | None = None,
     run_id: str | None = None,
     cutoff_wave: int = 1,
+    cutoff_date: str | None = None,
+    label_days: int = LABEL_HORIZON_DAYS,
 ) -> dict[str, int]:
-    """Build the `snapshot_wave = cutoff_wave` partition; return row counts."""
+    """Build the `snapshot_wave = cutoff_wave` partition; return row counts.
+
+    With `cutoff_date`, build that snapshot of the evaluation table instead (`cutoff_wave` is not
+    used: the latest wave before the date counts).
+    """
     batch_date = validate_batch_date(batch_date)
+    if cutoff_date:
+        cutoff_date = validate_batch_date(cutoff_date)
+    elif label_days != LABEL_HORIZON_DAYS:
+        raise ValueError("label_days can only be changed together with cutoff_date")
+    if label_days < 1:
+        raise ValueError("label_days must be at least 1")
     lakehouse = get_lakehouse_root(lakehouse_root)
     resolved_run_id = run_id or f"manual-{batch_date}-{uuid.uuid4().hex[:8]}"
     if not surveys_ready(spark, lakehouse, batch_date):
@@ -261,14 +283,20 @@ def run(
         )
         return {"rows": 0}
     load = lambda *p: spark.read.format("delta").load(join_path(lakehouse, *p))  # noqa: E731
-    target = join_path(lakehouse, "gold", TABLE_NAME)
+    target = join_path(lakehouse, "gold", EVAL_TABLE_NAME if cutoff_date else TABLE_NAME)
 
     audit_path = join_path(lakehouse, "dq", "dq_audit_results")
+    if cutoff_date:
+        waves = wave_windows(load("silver", "silver_survey_responses"))
+        before = F.col("wave_end") < F.to_date(F.lit(cutoff_date))
+        cutoff_wave = waves.filter(before).agg(F.max("survey_wave")).first()[0]
+        if cutoff_wave is None:
+            raise ValueError(f"no survey wave ended before {cutoff_date}")
     common = dict(
         run_id=resolved_run_id,
         batch_date=batch_date,
         layer="gold",
-        table_name=audit_name(cutoff_wave),
+        table_name=audit_name(cutoff_wave, cutoff_date),
     )
     responses = load("silver", "silver_survey_responses")
     scd2 = load("silver", "silver_employees_scd2")
@@ -281,22 +309,29 @@ def run(
     if any(r.status == "FAIL" for r in inputs):  # else an empty table looks like "no wave yet"
         write_audit_results(spark, inputs, audit_path)
         enforce_dq_gate(inputs)
-    window = wave_windows(responses).filter(F.col("survey_wave") == cutoff_wave).first()
-    if window is None:
-        logger.info("Wave %s not in silver_survey_responses yet; nothing to build.", cutoff_wave)
-        return {"rows": 0}
-    cutoff_date = F.date_add(F.lit(window["wave_end"]), 1)
-    cutoff_iso = spark.range(1).select(cutoff_date.cast("string")).first()[0]
+    through = data_through(timesheets)
+    if cutoff_date:
+        cutoff_iso = cutoff_date
+        as_of = (date.fromisoformat(cutoff_iso) - timedelta(days=1)).isoformat()
+        if through < as_of:  # else the last known employees would be used as if they were current
+            raise ValueError(f"cut-off {cutoff_iso} needs data up to {as_of}, found {through}")
+    else:
+        window = wave_windows(responses).filter(F.col("survey_wave") == cutoff_wave).first()
+        if window is None:
+            logger.info("Wave %s not in silver_survey_responses; nothing to build.", cutoff_wave)
+            return {"rows": 0}
+        cutoff_iso = (window["wave_end"] + timedelta(days=1)).isoformat()
 
     gold = build(
         spark,
         wave=cutoff_wave,
         cutoff_date=cutoff_iso,
-        through=data_through(timesheets),
+        through=through,
         scd2=scd2,
         timesheets=timesheets,
         responses=responses,
         answers=answers,
+        label_days=label_days,
     ).cache()
     try:
         cutoff = F.to_date(F.lit(cutoff_iso))
@@ -323,7 +358,10 @@ def run(
             ),
             check_expected_schema(gold, GOLD_EMPLOYEE_CHURN_FEATURES_SCHEMA, **common),
             check_not_null(gold, "emp_id", **common),
-            check_unique_key(gold, ["emp_id", "snapshot_wave"], **common),
+            # The key of the table it is written to: one row per employee and snapshot.
+            check_unique_key(
+                gold, ["emp_id", "cutoff_date" if cutoff_date else "snapshot_wave"], **common
+            ),
             check_rate(
                 abs(rows - active),
                 active,
@@ -349,9 +387,11 @@ def run(
         write_audit_results(spark, results, audit_path)
         enforce_dq_gate(results)
 
-        writer = gold.write.format("delta").partitionBy("snapshot_wave").mode("overwrite")
+        partition = "cutoff_date" if cutoff_date else "snapshot_wave"
+        writer = gold.write.format("delta").partitionBy(partition).mode("overwrite")
         if DeltaTable.isDeltaTable(spark, target):
-            writer = writer.option("replaceWhere", f"snapshot_wave = {int(cutoff_wave)}")
+            value = f"'{cutoff_iso}'" if cutoff_date else int(cutoff_wave)
+            writer = writer.option("replaceWhere", f"{partition} = {value}")
         writer.save(target)
         counts = {
             "rows": rows,
@@ -373,6 +413,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--cutoff-wave", type=int, default=1, help="Survey wave the snapshot is cut after."
     )
+    parser.add_argument(
+        "--cutoff-date",
+        default=None,
+        help="Build a later snapshot for the model test instead (YYYY-MM-DD).",
+    )
+    parser.add_argument(
+        "--label-days",
+        type=int,
+        default=LABEL_HORIZON_DAYS,
+        help="Length of the label window, only with --cutoff-date (70 for the holdout).",
+    )
     return parser.parse_args()
 
 
@@ -380,7 +431,16 @@ if __name__ == "__main__":
     args = parse_args()
     spark = get_spark_session("gold-employee-churn-features")
     try:
-        counts = run(spark, args.batch_date, args.lakehouse_root, args.run_id, args.cutoff_wave)
-        print(f"{TABLE_NAME} batch_date={args.batch_date}: {counts}")
+        counts = run(
+            spark,
+            args.batch_date,
+            args.lakehouse_root,
+            args.run_id,
+            args.cutoff_wave,
+            args.cutoff_date,
+            args.label_days,
+        )
+        table = EVAL_TABLE_NAME if args.cutoff_date else TABLE_NAME
+        print(f"{table} batch_date={args.batch_date}: {counts}")
     finally:
         spark.stop()

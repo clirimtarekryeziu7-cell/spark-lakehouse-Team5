@@ -27,7 +27,7 @@
 | Reporting | View 1 (Finance & Project Profitability) | Cli | Built; smoke-tested (`tests/test_reporting_finance.py`) and checked on the 14-day real data |
 | Reporting | View 3 (CRM Client Engagement) | Li | Done — tested (`tests/test_reporting_crm.py`) and checked on the 14-day data |
 | Docs | `architecture.md` §1 diagram & §7, README | _TBD_ | |
-| Bonus | Churn model (ROC-AUC + feature importance) | Hnin | Not started |
+| Bonus | Churn model (ROC-AUC + feature importance) | Hnin | Done — test ROC-AUC 0.82–0.84 for the three supervised models on a later period of the 200 days (intervals overlap, §6.1) |
 
 ---
 
@@ -455,8 +455,38 @@ survey date equals its batch date here. The only difference is 4 comment scores 
 No employee answers twice in a wave and no `survey_id` is in two files in the 200 days (DuckDB on the landing files), so the
 repeated-survey rule is only covered by tests.
 
-Open: how churn is evaluated on the holdout, which has no surveys (`docs/architecture.md` §2.3). The real attrition and churn labels can only be checked on the 200-day backfill (113 departures, wave 2; about 40
-wave-1 employees with `churned_within_quarter = 1`, counted from the landing files).
+**Churn model (bonus), 2026-12-15**, on the 200-day Gold tables (`lakehouse/full200`, §7), design in
+`docs/architecture.md` §2.3. Training: wave 1, 1,200 employees, 40 leavers (labels until 2026-04-16). Test: snapshot with
+cut-off 2026-04-21, 1,157 employees, 70 leavers (labels until 2026-07-19). Fixed settings, no tuning, scikit-learn 1.9.1.
+
+| Model | Test ROC-AUC (95% interval) | Average precision | Share of all leavers in the top 10% of scores | Leaver rate in the top 10% (115 people) |
+| :--- | :---: | :---: | :---: | :---: |
+| Logistic regression | 0.84 (0.79–0.88) | 0.31 | 44% (31 of 70) | 27% |
+| Random forest | 0.82 (0.77–0.86) | 0.27 | 43% (30 of 70) | 26% |
+| Gradient boosting | 0.82 (0.77–0.86) | 0.25 | 40% (28 of 70) | 24% |
+| Isolation Forest (no labels, comparison) | 0.64 (0.57–0.71) | 0.13 | 27% (19 of 70) | 17% |
+
+The leaver rate of all test employees is 6.1% (70 of 1,157), so the top 10% of logistic regression has about 4.5 times
+as many leavers as average. The test snapshot passed all its `ERROR` checks, incl. `no_feature_leakage` = 0 of 1,157 rows
+and `population_reconciliation` (audit name `gold_employee_churn_features_wave_2_cutoff_2026-04-21`; built before its
+uniqueness check was renamed to the table key `(emp_id, cutoff_date)`).
+
+- The intervals of the three supervised models overlap, so none is clearly better. With 40 training leavers the
+  non-linear models gain nothing over the linear one. Isolation Forest is far lower: leavers are only a little unusual,
+  so the labels matter.
+- Top features (ROC-AUC drop when shuffled): `compa_ratio` (pay below colleagues) and `months_since_promotion` are
+  the top two in all three supervised models, `enps_score` is in the top 4, work mode and distance in the top 7. Logistic regression signs:
+  lower pay, a longer wait for a promotion, a lower eNPS and a longer commute go with leaving.
+- Exploration of the training snapshot only (`ml/explore_churn_features.py`): 3.3% leave (35 of 40 voluntary), 17.5%
+  did not answer wave 1. Leavers vs stayers: eNPS 2.4 vs 4.7, `compa_ratio` 0.90 vs 1.00, 42 vs 24 months since the
+  last promotion. Onsite workers leave more often (6.3%) than hybrid and remote ones (2.2%, 2.4%). Strongly related:
+  `months_since_promotion` and Q05 (r = −0.82), `compa_ratio` and Q03 (r = 0.77).
+- An earlier version chose a model by random cross-validation on the training data (it chose logistic regression).
+  That was removed: churn models are compared out-of-time only. The test scores did not depend on it and stay the same.
+- Tests: `tests/test_churn_model.py`, 10 passed on made-up data, incl. "flipping the test labels mirrors every test
+  ROC-AUC" (no model sees the test labels) and "Isolation Forest ignores the training labels".
+
+Not covered: the holdout (the teacher's 70 days, runbook §8).
 
 ### 6.2 Airflow DAG & DQ gates (Hnin)
 
