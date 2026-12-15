@@ -29,7 +29,7 @@ spark-lakehouse-starter/
 │   ├── download_data.sh          # Linux/macOS wrapper (uses uv / python3 / docker)
 │   └── download_data.ps1         # Windows PowerShell wrapper (uses uv / python / docker)
 ├── dags/
-│   └── medallion_daily_dag.py    # Parameterized Airflow DAG (`clients` wired + TODO tasks)
+│   └── medallion_daily_dag.py    # Daily Airflow DAG: Bronze -> Silver -> Gold with a DQ gate per layer
 ├── spark_jobs/
 │   ├── common/spark_session.py   # Shared Delta/S3A SparkSession builder & path helpers
 │   ├── bronze/                   # Reference `ingest_clients.py` + TODO skeletons
@@ -150,7 +150,7 @@ uv run --no-project --with ruff ruff format --check .
 - Manifest-driven Cloudflare R2 dataset download & verification scripts (`scripts/download_data.{py,sh,ps1}`)
 - Shared `SparkSession` builder (`spark_jobs/common/spark_session.py`)
 - Reference Bronze → Silver mini-pipeline for **`clients`** (`ingest_clients.py` & `transform_clients.py`), `dq_audit_results` schema/writer (`dq/framework.py`), and unit tests (`tests/test_clients_pipeline.py`)
-- Parameterized Airflow DAG skeleton (`dags/medallion_daily_dag.py`) and Streamlit overview skeleton (`reporting/app.py`)
+- Starting version of the Airflow DAG (`dags/medallion_daily_dag.py`) and Streamlit overview skeleton (`reporting/app.py`)
 
 ### Student Deliverables (`TODO`)
 1. **Bronze Ingestion:** Implement `ingest_reference.py`, `ingest_hr.py`, `ingest_finance.py`, and `ingest_crm_surveys.py` with idempotent `_batch_date` partitioning.

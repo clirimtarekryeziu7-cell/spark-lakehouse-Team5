@@ -37,7 +37,7 @@ employee per wave (> 0), unknown employees (> 0), `survey_id` date different fro
 (> 0), surveys on or after the employee's termination date (> 0; kept). `row_count` INFO for both
 tables.
 
-Requires `silver_employees_scd2` first. (DAG wiring is still to do: Phase 5.)
+Requires `silver_employees_scd2` first.
 
 Quarantine rows hold the Bronze values after trimming (blank -> NULL); the raw row stays in
 Bronze. Before the first wave (no Bronze table yet) the run is a no-op and writes no audit rows.

@@ -1,9 +1,15 @@
-"""Parameterized daily Medallion Lakehouse DAG skeleton.
+"""Daily Medallion Lakehouse DAG: landing files -> Bronze -> Silver -> Gold, a DQ gate per layer.
 
-Reference pipeline (`clients` Bronze -> Silver) is wired end-to-end.
-Remaining domain tasks, DQ gates, Gold marts, and reporting refresh are
-scaffolded as `EmptyOperator` TODO placeholders matching the dependency graph
-in `docs/STUDENT_ASSIGNMENT.md` (Section 4.4).
+Every task gets the logical date (`{{ ds }}`) as `--batch-date`, and every job replaces only that
+date or rebuilds its whole table, so clearing or re-running a date never adds duplicates.
+
+- One run at a time (`max_active_runs=1`): `silver_employees_scd2` and the Gold marts are rebuilt
+  from all dates, so two runs would overwrite each other.
+- One Spark job at a time (`max_active_tasks=1`): all Silver and Gold jobs write to
+  `dq_audit_results`, and Delta on a shared local folder does not protect against two writers. The
+  Docker worker also has only 2 cores, which the first job takes. The graph itself is parallel.
+- Keep the DAG paused and use `airflow dags backfill` (runbook section 4): there are no landing
+  files for today's date, so a scheduled run would only wait for them and fail.
 """
 
 from __future__ import annotations
@@ -14,7 +20,10 @@ from datetime import datetime, timedelta
 from airflow import DAG
 from airflow.operators.bash import BashOperator
 from airflow.operators.empty import EmptyOperator
+from airflow.sensors.python import PythonSensor
 from airflow.utils.task_group import TaskGroup
+
+from spark_jobs.common.landing import landing_ready
 
 logger = logging.getLogger(__name__)
 
@@ -33,10 +42,26 @@ def _on_task_failure(context: dict) -> None:
     )
 
 
+def _spark_job(task_id: str, script: str, *args: str, pass_run_id: bool = True, **kwargs):
+    """One PySpark job for the logical date. Bronze ingest jobs write no audit rows: no run id."""
+    options = ['--batch-date "{{ ds }}"', *args]
+    if pass_run_id:
+        options.append('--run-id "{{ run_id }}"')
+    return BashOperator(
+        task_id=task_id,
+        bash_command=(
+            'spark-submit --master "${SPARK_MASTER_URL:-spark://spark-master:7077}" '
+            f"/opt/workspace/spark_jobs/{script} {' '.join(options)}"
+        ),
+        **kwargs,
+    )
+
+
 DEFAULT_ARGS = {
     "owner": "data-engineering",
     "depends_on_past": False,
-    "retries": 2,
+    # A failed check fails again on the same data; one retry is only for Spark or network hiccups.
+    "retries": 1,
     "retry_delay": timedelta(minutes=2),
     "execution_timeout": timedelta(minutes=30),
     "on_failure_callback": _on_task_failure,
@@ -45,113 +70,84 @@ DEFAULT_ARGS = {
 
 with DAG(
     dag_id="medallion_daily_pipeline",
-    description="Parameterized daily Medallion Lakehouse pipeline (starter scaffold)",
+    description="Parameterized daily Medallion Lakehouse pipeline",
     default_args=DEFAULT_ARGS,
     schedule="@daily",
     start_date=datetime(2026, 1, 1),
     catchup=False,
     max_active_runs=1,
+    max_active_tasks=1,
     tags=["lakehouse", "medallion", "spark"],
 ) as dag:
-    # TODO (Student Deliverable): Extend landing file checks to validate daily batch
-    # partitions for `employees`, `timesheets`, `invoices`, `expenses`, `crm_events`,
-    # and weekday-only `fx_rates` (skipping Saturdays/Sundays).
-    sense_landing_files = BashOperator(
+    # Waits up to 10 minutes for late files. Weekend fx_rates and surveys are not waited for.
+    sense_landing_files = PythonSensor(
         task_id="sense_landing_files",
-        bash_command=(
-            'test -f "${LANDING_ROOT:-/opt/workspace/data/landing}/clients/clients.csv" '
-            '|| { echo "Missing clients.csv in LANDING_ROOT"; exit 1; }'
-        ),
+        python_callable=landing_ready,
+        op_args=["{{ ds }}"],
+        mode="reschedule",
+        poke_interval=60,
+        timeout=600,
+        retries=0,
     )
 
     with TaskGroup(group_id="bronze_ingest") as bronze_ingest:
-        ingest_clients = BashOperator(
-            task_id="ingest_clients",
-            bash_command=(
-                'spark-submit --master "${SPARK_MASTER_URL:-spark://spark-master:7077}" '
-                '/opt/workspace/spark_jobs/bronze/ingest_clients.py --batch-date "{{ ds }}"'
-            ),
-        )
-        # TODO: Replace these placeholders with BashOperator / SparkSubmitOperator tasks.
-        ingest_reference_todo = EmptyOperator(task_id="ingest_reference_todo")
-        ingest_hr_todo = EmptyOperator(task_id="ingest_hr_todo")
-        ingest_finance_todo = EmptyOperator(task_id="ingest_finance_todo")
-        ingest_crm_surveys_todo = EmptyOperator(task_id="ingest_crm_surveys_todo")
+        for name in ("clients", "reference", "hr", "finance", "crm_surveys"):
+            _spark_job(f"ingest_{name}", f"bronze/ingest_{name}.py", pass_run_id=False)
 
-    # TODO: Wire Bronze DQ gate validating mandatory daily partitions & row counts.
-    dq_bronze_gate = EmptyOperator(task_id="dq_bronze_gate")
+    dq_bronze_gate = _spark_job("dq_bronze_gate", "bronze/dq_bronze_gate.py")
 
     with TaskGroup(group_id="silver_transform") as silver_transform:
         # Dimensions & FX rates
-        transform_clients = BashOperator(
-            task_id="transform_clients",
-            bash_command=(
-                'spark-submit --master "${SPARK_MASTER_URL:-spark://spark-master:7077}" '
-                "/opt/workspace/spark_jobs/silver/transform_clients.py "
-                '--batch-date "{{ ds }}" --run-id "{{ run_id }}"'
-            ),
+        transform_clients = _spark_job("transform_clients", "silver/transform_clients.py")
+        transform_projects = _spark_job("transform_projects", "silver/transform_projects.py")
+        transform_employees_scd2 = _spark_job(
+            "transform_employees_scd2", "silver/transform_employees_scd2.py"
         )
-        # TODO: Replace placeholders with actual Silver PySpark tasks.
-        transform_employees_scd2_todo = EmptyOperator(task_id="transform_employees_scd2_todo")
-        transform_fx_rates = BashOperator(
-            task_id="transform_fx_rates",
-            bash_command=(
-                'spark-submit --master "${SPARK_MASTER_URL:-spark://spark-master:7077}" '
-                "/opt/workspace/spark_jobs/silver/transform_fx_rates.py "
-                '--batch-date "{{ ds }}" --run-id "{{ run_id }}"'
-            ),
-        )
+        transform_fx_rates = _spark_job("transform_fx_rates", "silver/transform_fx_rates.py")
 
-        # Facts & Surveys (depend on conformed dimensions / FX rates)
-        transform_timesheets_todo = EmptyOperator(task_id="transform_timesheets_todo")
-        # Needs silver_projects (CRM) as well as FX; add that edge when its task is wired.
-        transform_invoices_expenses = BashOperator(
-            task_id="transform_invoices_expenses",
-            bash_command=(
-                'spark-submit --master "${SPARK_MASTER_URL:-spark://spark-master:7077}" '
-                "/opt/workspace/spark_jobs/silver/transform_invoices_expenses.py "
-                '--batch-date "{{ ds }}" --run-id "{{ run_id }}"'
-            ),
+        # Facts & surveys
+        transform_timesheets = _spark_job("transform_timesheets", "silver/transform_timesheets.py")
+        transform_invoices_expenses = _spark_job(
+            "transform_invoices_expenses", "silver/transform_invoices_expenses.py"
         )
-        transform_crm_events_todo = EmptyOperator(task_id="transform_crm_events_todo")
-        transform_surveys_todo = EmptyOperator(task_id="transform_surveys_todo")
+        transform_crm_events = _spark_job("transform_crm_events", "silver/transform_crm_events.py")
+        transform_surveys = _spark_job("transform_surveys", "silver/transform_surveys.py")
 
-        # Timesheets and surveys both look up the employee version valid on their date.
-        transform_employees_scd2_todo >> [transform_timesheets_todo, transform_surveys_todo]
+        # Projects and events are checked against the clients, timesheets and invoices against the
+        # projects. Timesheets and surveys look up the employee version valid on their date.
+        transform_clients >> [transform_projects, transform_crm_events]
+        transform_projects >> [transform_timesheets, transform_invoices_expenses]
+        transform_employees_scd2 >> [transform_timesheets, transform_surveys]
         transform_fx_rates >> transform_invoices_expenses
-        transform_clients >> transform_crm_events_todo
 
-    # TODO: Wire Silver DQ gate (SCD2 no-overlap, zero NULL EUR amounts, quarantine warn ratio).
-    dq_silver_gate = EmptyOperator(task_id="dq_silver_gate")
+    dq_silver_gate = _spark_job(
+        "dq_silver_gate",
+        "common/dq_layer_gate.py",
+        "--layer silver",
+        # Gold is rebuilt from all of Silver: if an earlier date failed, its rows would be missing
+        # without any check failing. So a date's Gold waits until the previous date passed here.
+        depends_on_past=True,
+    )
 
     with TaskGroup(group_id="gold_marts") as gold_marts:
-        # TODO: Replace placeholders with parallel Gold mart PySpark tasks.
-        gold_project_profitability = BashOperator(
-            task_id="gold_project_profitability",
-            bash_command=(
-                'spark-submit --master "${SPARK_MASTER_URL:-spark://spark-master:7077}" '
-                "/opt/workspace/spark_jobs/gold/build_project_profitability.py "
-                '--batch-date "{{ ds }}" --run-id "{{ run_id }}"'
-            ),
-        )
-        gold_department_finance = BashOperator(
-            task_id="gold_department_finance",
-            bash_command=(
-                'spark-submit --master "${SPARK_MASTER_URL:-spark://spark-master:7077}" '
-                "/opt/workspace/spark_jobs/gold/build_department_finance.py "
-                '--batch-date "{{ ds }}" --run-id "{{ run_id }}"'
-            ),
-        )
-        gold_client_engagement_todo = EmptyOperator(task_id="gold_client_engagement_todo")
-        gold_hr_enps_analytics_todo = EmptyOperator(task_id="gold_hr_enps_analytics_todo")
-        gold_employee_churn_features_todo = EmptyOperator(
-            task_id="gold_employee_churn_features_todo"
-        )
+        # Builds `gold_project_profitability_summary` as well.
+        _spark_job("gold_project_profitability", "gold/build_project_profitability.py")
+        _spark_job("gold_department_finance", "gold/build_department_finance.py")
+        _spark_job("gold_client_engagement", "gold/build_client_engagement.py")
+        # The four HR marts do nothing before the first survey wave (2026-01-09). Churn features are
+        # cut after wave 1; build later waves by hand with `--cutoff-wave 2` (runbook section 4).
+        for name in (
+            "hr_enps_analytics",
+            "employee_churn_features",
+            "hr_attrition",
+            "survey_comments",
+        ):
+            _spark_job(f"gold_{name}", f"gold/build_{name}.py")
 
-    # TODO: Wire Gold DQ gate validating Gold mart schemas, primary keys & KPI sanity bounds.
-    dq_gold_gate = EmptyOperator(task_id="dq_gold_gate")
+    dq_gold_gate = _spark_job("dq_gold_gate", "common/dq_layer_gate.py", "--layer gold")
 
-    # TODO: Implement reporting cache/view refresh or verification check if applicable.
+    # Nothing to refresh: the dashboard reads the live Delta tables through DuckDB. This task marks
+    # the point from which the new data is checked and visible.
     refresh_reporting_layer = EmptyOperator(task_id="refresh_reporting_layer")
 
     (
