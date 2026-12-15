@@ -40,6 +40,7 @@ def required_files(batch_date: str) -> list[str]:
 
 def missing_files(batch_date: str, landing_root: str | None = None) -> list[str]:
     """Required files that are not there yet."""
+    # The sensor runs in the Airflow scheduler, without Spark, so it cannot use the Spark helpers.
     root = Path(landing_root or os.getenv("LANDING_ROOT", "./data/landing"))
     return [f for f in required_files(batch_date) if not (root / f).is_file()]
 

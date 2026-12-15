@@ -85,4 +85,9 @@ def test_one_spark_job_at_a_time_with_retries(dag):
     assert (dag.max_active_runs, dag.max_active_tasks, dag.catchup) == (1, 1, False)
     for task in dag.tasks:
         assert task.execution_timeout and task.on_failure_callback
-        assert task.retries >= 1 or task.task_id == "sense_landing_files"
+        assert task.retries == (0 if task.task_id == "sense_landing_files" else 1)
+
+
+def test_gold_waits_for_the_previous_date(dag):
+    waits = {t.task_id for t in dag.tasks if t.depends_on_past}
+    assert waits == {"dq_silver_gate"}
