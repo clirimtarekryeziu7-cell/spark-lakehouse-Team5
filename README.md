@@ -2,8 +2,7 @@
 
 A daily data pipeline for a fictional consulting company, built with **PySpark, Delta Lake, Airflow, DuckDB and Streamlit**.
 It loads 10 source datasets (HR, finance, projects, CRM, employee surveys), cleans them through **Bronze, Silver and Gold**
-layers with a data quality gate after each layer, and shows the results in a dashboard with four views
-(view 3, CRM, and its Gold table are in progress).
+layers with a data quality gate after each layer, and shows the results in a dashboard with four views.
 
 | Document | Content |
 | :--- | :--- |
@@ -32,7 +31,8 @@ spark-lakehouse-Team5/
 ├── scripts/
 │   ├── download_data.py          # Manifest-driven Cloudflare R2 downloader & verifier
 │   ├── download_data.sh          # Linux/macOS wrapper (uses uv / python3 / docker)
-│   └── download_data.ps1         # Windows PowerShell wrapper (uses uv / python / docker)
+│   ├── download_data.ps1         # Windows PowerShell wrapper (uses uv / python / docker)
+│   └── check_sanity_counts.py    # Read-only check of a lakehouse against SANITY_CHECKS (runbook section 4)
 ├── dags/
 │   └── medallion_daily_dag.py    # Daily Airflow DAG: Bronze -> Silver -> Gold with a DQ gate per layer
 ├── spark_jobs/

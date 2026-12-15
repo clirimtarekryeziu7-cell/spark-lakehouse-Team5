@@ -18,7 +18,6 @@ import pytest
 pytest.importorskip("airflow")
 
 from airflow.models import DagBag  # noqa: E402
-from airflow.operators.empty import EmptyOperator  # noqa: E402
 
 from spark_jobs.common.dq_layer_gate import EXPECTED_TABLES, SURVEY_TABLES  # noqa: E402
 
@@ -77,11 +76,7 @@ def test_every_job_gets_the_logical_date_and_exists(dag):
 
 
 def test_gold_gate_expects_every_wired_mart(dag):
-    wired = {
-        t.label
-        for t in dag.tasks
-        if t.task_id.startswith("gold_marts.") and not isinstance(t, EmptyOperator)
-    }
+    wired = {t.label for t in dag.tasks if t.task_id.startswith("gold_marts.")}
     # One task may build more than one table, so the gate may list extra ones.
     assert wired <= set(EXPECTED_TABLES["gold"] + SURVEY_TABLES["gold"])
 
@@ -90,4 +85,9 @@ def test_one_spark_job_at_a_time_with_retries(dag):
     assert (dag.max_active_runs, dag.max_active_tasks, dag.catchup) == (1, 1, False)
     for task in dag.tasks:
         assert task.execution_timeout and task.on_failure_callback
-        assert task.retries >= 1 or task.task_id == "sense_landing_files"
+        assert task.retries == (0 if task.task_id == "sense_landing_files" else 1)
+
+
+def test_gold_waits_for_the_previous_date(dag):
+    waits = {t.task_id for t in dag.tasks if t.depends_on_past}
+    assert waits == {"dq_silver_gate"}

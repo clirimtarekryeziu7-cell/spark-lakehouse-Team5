@@ -7,8 +7,7 @@ it: [`runbook.md`](./runbook.md). Test results: [`qa_verification.md`](./qa_veri
 
 ## 1. System & Medallion Architecture Diagram
 
-The Airflow DAG `medallion_daily_pipeline` runs all steps from Bronze to `dq_gold_gate` as PySpark jobs for one `batch_date`
-(`gold_client_engagement` is still an empty task). Each gate stops the run when an `ERROR` check failed, so the next layer
+The Airflow DAG `medallion_daily_pipeline` runs all steps from Bronze to `dq_gold_gate` as PySpark jobs for one `batch_date`. Each gate stops the run when an `ERROR` check failed, so the next layer
 never reads bad data.
 
 ```mermaid
@@ -35,7 +34,7 @@ flowchart TD
 
     subgraph gold["Gold · 5 marts and 3 helper tables"]
         direction TB
-        m_crm["<b>CRM</b><br/>gold_client_engagement<br/>(in progress)"]
+        m_crm["<b>CRM</b><br/>gold_client_engagement"]
         m_hr["<b>HR and eNPS</b><br/>gold_hr_enps_analytics<br/>gold_employee_churn_features<br/>gold_hr_attrition<br/>gold_survey_comments"]
         m_fin["<b>Finance</b><br/>gold_project_profitability<br/>gold_project_profitability_summary<br/>gold_department_finance"]
     end
@@ -71,9 +70,9 @@ date again gives the same data (apart from timestamps, run ids and the random `c
 3. **Delete and append**: `dq_audit_results` (per date, layer and table) and `silver_quarantine/clients`. These are two
    commits, so a reader can miss the rows for a moment.
 
-We partition by `_batch_date` because every re-run, backfill and holdout day works on exactly one date. The Gold tables built
-so far are small (the largest, `gold_survey_comments`, has 8,103 rows for wave 1), so partitions would only create small
-files. `gold_client_engagement` will be larger (about 188,000 rows for 200 days).
+We partition by `_batch_date` because every re-run, backfill and holdout day works on exactly one date. The Gold tables are
+small: on the 200 days the largest, `gold_client_engagement`, has 188,326 rows, so partitions would only create small
+files.
 
 | Layer | Path Pattern | Partition Column(s) | Write / Idempotency Strategy |
 | :--- | :--- | :--- | :--- |
@@ -91,6 +90,7 @@ files. `gold_client_engagement` will be larger (about 188,000 rows for 200 days)
 | ↳ `gold_project_profitability`, `gold_project_profitability_summary` | `lakehouse/gold/gold_project_profitability[_summary]` | None | Grain `(project_id, year_month)` and `project_id`. Rebuilt from all of `silver_invoices` (month of `issued_date`), `silver_timesheets` (month of `work_date`), `silver_employees_scd2` and `silver_projects`; both overwritten after one DQ gate. Labour cost uses the rate of the SCD2 version valid on the day: `ts.emp_id = emp.emp_id AND ts.work_date BETWEEN emp.valid_from AND emp.valid_to` (`spark_jobs/gold/labor.py`). A month with only revenue or only labour still gets a row (the missing side is 0). `gross_margin_pct` is NULL unless net revenue is at least 1 cent: with zero or negative net revenue (credit notes only) the ratio would show a loss as a profit, so the EUR margin is the figure to read. `budget_utilization_pct` is NULL when the budget is missing or ≤ 0. Two writes (monthly, then summary): if the second fails, re-run the date. |
 | ↳ `gold_hr_enps_analytics`, `gold_hr_attrition`, `gold_survey_comments` | `lakehouse/gold/<table>` | None | Full recompute from Silver + overwrite, after the ERROR checks pass (small tables; any re-run gives the same result for the same Silver, except the random `comment_id`). Before the first survey wave (no survey rows in Silver, and none in Bronze up to the `batch_date`) the job is a no-op and writes no audit rows; if only Silver is missing it fails. See §2.3. |
 | ↳ `gold_employee_churn_features` | `lakehouse/gold/gold_employee_churn_features` | `snapshot_wave` | One snapshot per survey wave (`--cutoff-wave`, default 1), atomic `replaceWhere snapshot_wave = N`; other waves untouched. Same rule before the first wave. See §2.3. |
+| ↳ `gold_client_engagement` | `lakehouse/gold/gold_client_engagement` | None | Grain `(client_id, client_tier, event_type, event_date)`, `event_date` = UTC date of the event. Rebuilt from all of `silver_crm_events` and overwritten after its DQ gate passes (re-running any date gives the same table). `avg_api_latency_ms` and `p95_api_latency_ms` cover `api_call` only (NULL otherwise); `latency_sample_count` is the number of events behind them, so weight the mean by it when rolling up (a p95 cannot be rolled up). `rate_limited_count` = `api_call` events with HTTP 429. `critical_ticket_count` = `support_ticket` with `severity = 'critical'`. `pipeline_arr_delta_eur` is the open pipeline: an opportunity `(client_id, opportunity_id)` has many `contract_renewal` events. Repeated events carry a new amount for the same opportunity, so we take the latest as its current value (by `event_ts`, then `event_id`) and count it only in an open stage (`discovery`, `proposal`, `negotiation`); `closed_won` is excluded because a signed deal is no longer pipeline. The value sits on the date of that latest event, so a past date can change when a newer event arrives. An event without `opportunity_id` counts on its own. The assignment does not define this metric; `opportunity_id` alone is not used because one id is shared by many clients. |
 | **DQ Audit** | `lakehouse/dq/dq_audit_results` | `batch_date` | Delete `(batch_date, layer, table_name)` + append |
 
 ### 2.1 Bronze Table Contract (owner: Hnin)
@@ -120,7 +120,7 @@ quarantine it).
 
 | Silver table | Job | Write strategy | Key columns | Dedup (extra copies are quarantined) |
 | :--- | :--- | :--- | :--- | :--- |
-| `silver_clients` | `transform_clients.py` (reference job) | Full overwrite | `client_id, client_name, tier` | `client_id`: latest `_ingested_at`, then `client_name` |
+| `silver_clients` | `transform_clients.py` (reference job) | Full overwrite | `client_id, client_name, tier` | `client_id`: latest `_ingested_at`, then `client_name`, `tier`; extra copies go to quarantine |
 | `silver_projects` | `transform_projects.py` | Full overwrite | `project_id, client_id, budget_eur (double), status` | `project_id`: latest `_ingested_at`, highest `budget_eur`, then `client_id`, `status` |
 | `silver_crm_events` | `transform_crm_events.py` | `replaceWhere` on `_batch_date` | `event_id, client_id, client_name, client_tier, event_type, event_ts, event_date, payload_raw` and typed payload columns | `event_id` within the batch: earliest `event_ts`, then `client_id`, `event_type`, `payload_raw`, `_source_file`, `timestamp_raw` |
 
@@ -162,7 +162,7 @@ Shared logic in `spark_jobs/gold/hr_common.py`, so all four marts use the same d
 | Churn evaluation on the holdout | **Open team decision.** The holdout (`2026-07-20` to `2026-09-27`) has no surveys, and the label windows end on 2026-04-16 (wave 1) and 2026-05-28 (wave 2), both inside the 200 days. Scoring a survey wave is therefore no out-of-time test on the holdout. Option: a snapshot as of 2026-07-19, with the latest survey as feature. The holdout covers only 70 of its 90 label days, so a shorter label window would be needed. |
 | Churn label | `churned_within_quarter` = 1 if the employee departs on or before cut-off + 89 days (incl. a backdated termination: they were active on the as-of date); 0 once `data_through` reaches that day; **NULL** until then (`label_observed = false`), so "not yet observed" is never read as "stayed". |
 | Comment privacy | `gold_survey_comments` has no `emp_id`, `survey_id` (embeds the employee number) or exact `survey_date` (only `survey_wave`). `comment_id = sha2(random per-run salt ‖ survey_id ‖ question_id)`: unique, not reversible, changes on every rebuild. Small groups (`attributes_suppressed = true`): attributes become NULL until the remaining ones cover the comments of at least 5 people in the wave. Step 1 `seniority_level` + `work_mode`, step 2 `enps_category`, step 3 `department`. Where `enps_category` is NULL, `numeric_score` of the Q01 and OVERALL rows is NULL too (it is the eNPS score). Not covered: what the text itself gives away; the other scores, which can be matched with cells of `gold_hr_enps_analytics` that have 1–4 respondents (the dashboard must hide those cells); the rows left over after a step, which can belong to fewer than 5 people because the 5 include people whose rows still show more attributes; older Delta versions of the table. |
-| Small eNPS cells | `gold_hr_enps_analytics` keeps the assignment's grain, so a cell can be one person (33 of 87 cells have 1–4 respondents on the 14-day slice). Dashboard view 2 must not show scores for cells with fewer than 5 respondents; roll them up instead. |
+| Small eNPS cells | `gold_hr_enps_analytics` keeps the assignment's grain, so a cell can be one person (33 of 87 cells have 1–4 respondents on the 14-day slice). Dashboard view 2 rolls them up and shows no score or rate for a group of fewer than 5 people. If the hidden groups together are still fewer than 5, the next smallest group is hidden too, because total minus visible groups would reveal them. Filters could do the same (all work modes minus Hybrid minus Remote = Onsite), so grouping by seniority is only offered for the whole company, and compa-ratio only for all work modes. Comment scores are averages over the whole wave, whatever the filters, and only for texts written at least 5 times. This relies on every department × work mode and department × compa-ratio bucket having at least 5 people (smallest on the 14 days: 14 respondents and 18 employees); a smaller one could be calculated from other filter settings. Not covered: hidden groups that all gave the same kind of answer (total minus visible groups then shows it), and comparing with the eNPS group of the comments on the same page. These can still reveal the eNPS category of a small group, so the page is for HR only. |
 
 Note: with only the 14-day slice, wave 1 looks complete on Jan 14, so the churn cut-off is 2026-01-15. On the full
 200 days it is 2026-01-17 as the assignment specifies; no date is hard-coded.
@@ -347,7 +347,9 @@ For survey answers it covers the answers of the kept responses; answers of a dup
 | Bronze | all tables with `_corrupt_record` (all except `clients`, `timesheets`) | `corrupt_records` | `WARN` | `_corrupt_record IS NOT NULL` count = 0 (malformed source rows kept in Bronze; "zero silent data loss") | Log; Silver quarantines them with `malformed_record` |
 | Bronze | `clients`, `projects`, `survey_questions` | `non_empty_partition` | `ERROR` | Snapshot has > 0 rows | Fail `dq_bronze_gate` |
 | Bronze | all 10 tables (`employee_surveys` only gets this one) | `row_count` | `INFO` | Always `PASS`; `total_count` = rows in the batch (feeds dashboard view 4) | Log only |
-| Silver | `silver_clients` | `not_null_client_id`, `expected_schema` | `ERROR` | `client_id IS NOT NULL`; schema = `SILVER_CLIENTS_SCHEMA` | Fail task before Silver is written |
+| Silver | `silver_clients` | `not_null_client_id`, `unique_client_id`, `row_reconciliation`, `expected_schema` | `ERROR` | `client_id` non-null and unique; Bronze rows = Silver + quarantine; schema = `SILVER_CLIENTS_SCHEMA` | Fail task before Silver is written |
+| Silver | `silver_clients` | `quarantine_ratio` | `WARN` | Share of quarantined rows ≤ 8% | Log |
+| Silver | `silver_clients` | quarantine routing | – | `missing_client_id`, `missing_client_name`, `invalid_client_tier`, `duplicate_client_id` | Row goes to `silver_quarantine/clients` with `dq_reasons` |
 | Silver | `silver_crm_events` | `not_null_event_id`, `not_null_client_id`, `not_null_client_name`, `unique_event_id` | `ERROR` | Keys are non-null and unique, and every event has its client, in the cleansed batch | Fail task before Silver is written |
 | Silver | `silver_crm_events`, `silver_projects` | `expected_schema` | `ERROR` | Column names and types equal `SILVER_CRM_EVENTS_SCHEMA` / `SILVER_PROJECTS_SCHEMA` | Fail task before Silver is written |
 | Silver | `silver_projects` | `not_null_project_id`, `unique_project_id` | `ERROR` | Key is non-null and unique | Fail task before Silver is written |
@@ -428,7 +430,8 @@ For survey answers it covers the answers of the kept responses; answers of a dup
 | Gold | `gold_hr_attrition` | `expected_schema`, `unique_department_work_mode_compa_ratio_bucket_survey_wave`, `compa_bucket_not_null`, `attrition_rate_in_range` | `ERROR` | Schema; cell key unique; every employee bucketed (a NULL `compa_ratio` would drop out of the breakdown, so ERROR here, WARN in the churn table where the row still exists); rates within [0, 1] | Fail task |
 | Gold | `gold_survey_comments` | `expected_schema`, `not_null_comment_text`, `unique_comment_id`, `comment_reconciliation` | `ERROR` | Schema; text present; one row per comment; every Silver comment reaches Gold | Fail task |
 | Gold | `gold_employee_churn_features_wave_<n>` | same checks as `gold_employee_churn_features` | – | Audit name of a churn run for a later wave (`--cutoff-wave n`). The audit writer replaces all rows of a table and batch date, so under one name it would delete the results of wave 1 | A failed `ERROR` check fails the manual job; `dq_gold_gate` ignores it |
-| Gold | all four | `row_count` | `INFO` | Rows written | Log only |
+| Gold | all four HR marts and `gold_client_engagement` | `row_count` | `INFO` | Rows written | Log only |
+| Gold | `gold_client_engagement` | `expected_schema`, `input_not_empty`, `not_null_client_id`, `not_null_client_tier`, `not_null_event_type`, `not_null_event_date`, `not_null_event_count`, `unique_grain`, `event_reconciliation` | `ERROR` | Columns and types as documented; `silver_crm_events` has rows; grain keys and `event_count` non-null; one row per grain; `SUM(event_count)` = `silver_crm_events` rows | Fail task before Gold is written |
 
 ---
 
@@ -445,18 +448,19 @@ sense_landing_files
                       projects + fx_rates → invoices_expenses
                       employees_scd2 → surveys
   → dq_silver_gate
-  → gold_marts        project_profitability · department_finance · hr_enps_analytics · employee_churn_features ·
-                      hr_attrition · survey_comments (placeholder: client_engagement)
+  → gold_marts        project_profitability · department_finance · client_engagement · hr_enps_analytics ·
+                      employee_churn_features · hr_attrition · survey_comments
   → dq_gold_gate → refresh_reporting_layer
 ```
 
 | Topic | Choice |
 | :--- | :--- |
-| Schedule | `@daily`, `catchup=False`. Every job gets the logical date `{{ ds }}` as `--batch-date`. The data is historical, so the DAG stays paused and dates are run with `airflow dags backfill` (runbook §4) |
+| Schedule | `@daily`, `catchup=False`. Every job gets the logical date `{{ ds }}` as `--batch-date`. The data is historical, so the DAG stays paused and dates are run with `airflow dags backfill`, long ranges with `run_backfill.py` (runbook §4) |
 | Landing check | Waits up to 10 minutes (checks every 60 s, without keeping a worker slot) for the full-load files and that date's daily files. `fx_rates` on weekdays only; surveys are never waited for because they only come on wave days |
 | Concurrency | One DAG run and one task at a time. `silver_employees_scd2` and the Gold marts are rebuilt from all dates, all Silver and Gold jobs write to `dq_audit_results`, and Delta on a shared local folder has no protection against two writers. Spark still works in parallel inside each job. The graph is parallel too: with object storage and a lock provider, raise `max_active_tasks` and limit each job with `--conf spark.cores.max=1 --conf spark.executor.memory=512m`, so that the first job does not take all cores. With one job at a time these limits would only make it slower |
-| Retries | 2 retries after 2 minutes (gates: 1), 30-minute timeout per task, and a failure callback that logs DAG, task, date, run and error. A job replaces its own date or rebuilds its whole table, so a retry never duplicates rows |
+| Retries | 1 retry after 2 minutes (a failed check fails again on the same data; landing check: none), 30-minute timeout per task, and a failure callback that logs DAG, task, date, run and error. A job replaces its own date or rebuilds its whole table, so a retry never duplicates rows |
 | Gates | Bronze: `dq_bronze_gate.py` runs the checks itself. Silver and Gold: the jobs check their own output and fail on an `ERROR` before publishing (`silver_clients`: since PR #14); `dq_layer_gate.py` then reads `dq_audit_results` for the date and stops the run if an expected table has no results from this run, a required check is missing, `silver_clients` or `silver_projects` is empty, or any `ERROR` check failed (except in manual churn runs for later waves). `WARN` never stops the run |
+| Failed date | `airflow dags backfill` stops after a failed date (with one run at a time; unless `--continue-on-failures`). In addition `dq_silver_gate` has `depends_on_past`: a date's Gold only runs once the previous Airflow run passed its Silver gate, because Gold is rebuilt from all of Silver and a missing date would fail no check. It does not see dates loaded outside Airflow, and after a failed re-run of an old date the next new date only checks the date before it (runbook §4) |
 | Before the first wave | Jan 1–8 has no survey table, so the gates do not expect the survey tables and HR marts on those days, also when one is re-run later. `gold_employee_churn_features` needs wave 1, so run the holdout on top of the 200 days, not in an empty lakehouse |
 | New Gold mart | Wire its task and add the table to `EXPECTED_TABLES` in `spark_jobs/common/dq_layer_gate.py` |
 
@@ -476,5 +480,5 @@ The dashboard is a Streamlit app (`reporting/app.py`) with a start page and four
 | :--- | :--- |
 | 1. Finance & Project Profitability | Net revenue = invoices + credit notes (negative amounts), in EUR. Labour cost = hours × the hourly rate valid on the work date. Gross margin = net revenue − labour cost. Budget burn = labour cost of the selected months ÷ project budget. Billable utilization = billable hours ÷ available hours |
 | 2. HR, Attrition & eNPS Pulse | eNPS = % promoters − % detractors. Attrition = leavers within 90 days of the first survey day ÷ headcount on that day. Driver scores Q02–Q10 on a scale from 1 to 5 (§2.3) |
-| 3. CRM Client Engagement | In progress: events per client tier and type, traffic share of `VIP_CORP_001`, API latency, critical tickets |
+| 3. CRM Client Engagement | Events per client tier and type. `VIP_CORP_001` share = its events ÷ all events of the selected dates and tiers. Critical tickets = support tickets with severity `critical`. API latency: mean over `api_call` events weighted by the number of calls; p95 for one client only (percentiles of clients cannot be combined). Rate limited = calls refused with HTTP 429. Open pipeline ARR = yearly revenue change of renewals not yet `closed_won`, each at its latest event |
 | 4. Pipeline & Data Quality Health | Quarantine rate = quarantined rows (with duplicates) ÷ rows read by Silver, daily sources only. Checks passed = `PASS` ÷ all checks without the `INFO` row counts. Run history per table and day |

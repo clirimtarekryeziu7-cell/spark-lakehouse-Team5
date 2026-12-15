@@ -18,7 +18,8 @@ How to set up, run, backfill and repair the pipeline. Design and reasons: [`arch
    Keep `AIRFLOW_UID=185`. That is the user of the Spark containers: the Airflow task creates the table folders and
    the Spark worker writes into them, so both need the same user. A `.env` made before this change still has `50000`:
    change it, empty `./logs` (its folders belong to the old user), then `docker compose up -d`.
-   On native Linux, also give that user the output folders once: `sudo chown -R 185:0 logs lakehouse`.
+   On native Linux, also give that user the output folders once: `sudo chown -R 185:0 logs lakehouse`. Afterwards
+   your own user needs `sudo` to change or delete files there.
 
 2. Build and start the local stack:
    ```bash
@@ -116,6 +117,19 @@ docker compose exec airflow-scheduler airflow dags backfill medallion_daily_pipe
   --start-date 2026-01-09 --end-date 2026-01-09 --reset-dagruns -y
 ```
 
+**After a failed date:** the backfill stops there. Never use `--continue-on-failures`: Gold is rebuilt from all of
+Silver, so it would silently miss the failed date. Fix the cause, then run the backfill again from the failed date with
+`--rerun-failed-tasks` (only the failed tasks) or `--reset-dagruns -y` (the whole dates again). Without one of them the
+backfill does nothing, because the failed tasks stay failed.
+
+A date's Gold also waits until the **previous Airflow run** (by date) passed `dq_silver_gate`. That covers the next
+new date, but not every case: if a re-run of an old date fails, fix it before running new dates. Dates loaded with
+`run_backfill.py` are not Airflow runs and are not checked. List failed runs with:
+
+```bash
+docker compose exec airflow-scheduler airflow dags list-runs -d medallion_daily_pipeline --state failed
+```
+
 **Time:** 24–36 minutes per date on one laptop (2 worker cores), measured on Jan 8–10. Most of it is starting Spark
 once per task. At that speed 200 dates would take more than 4 days, so use the runner below for long ranges.
 
@@ -124,21 +138,27 @@ Same jobs, order and DQ gates as the DAG, but one Spark session for all dates. G
 of a call, because it is rebuilt from all of Silver anyway. Airflow stays the normal way to run the pipeline.
 
 ```powershell
-docker compose run --rm --no-deps -e SPARK_MASTER_URL="local[8]" spark-master python3 /opt/workspace/spark_jobs/run_backfill.py --start-date 2026-01-01 --end-date 2026-07-19 --lakehouse-root /opt/workspace/lakehouse/full200
+docker compose run --rm --no-deps -e SPARK_MASTER_URL="local[8]" spark-master python3 /opt/workspace/spark_jobs/run_backfill.py --start-date 2026-01-01 --end-date 2026-07-19 --driver-memory 6g --lakehouse-root /opt/workspace/lakehouse/full200
 ```
 
 - Start with an empty lakehouse folder (`lakehouse/full200` here) and let nothing else write to it.
 - After a stop or crash, run the same command again: finished dates are skipped, the interrupted date starts again.
 - `--max-days 20` ends the call after 20 dates. Progress is in `_backfill/done.csv`, seconds per job in `timings.csv`.
 - If a job or gate fails, the run stops with the error. Fix the cause and run the same command again.
-- **Time:** 3–6 minutes per date on a 4-core laptop (Jan 1–12). <!-- TODO: time of the full 200 dates. -->
+- **Time:** 3–6 minutes per date on a 4-core laptop (Jan 1–12); one date in its own call took 9 minutes, 2 of them for Gold. All 200 dates took **2 hours** on a MacBook Air M4
+  (`local[8]`, `--driver-memory 6g`): 36 s per date, the last one 81 s with Gold. No job took longer than 10 s.
+- **Check the result:** `uv run python scripts/check_sanity_counts.py lakehouse/full200 --days 200` compares it with
+  `docs/SANITY_CHECKS.md` in a few seconds (`--days 14` for the first 14 dates). It only reads. It exits with 1 if a
+  check fails or a table is missing (`--allow-skip` accepts missing tables).
 
 **Churn features for wave 2:** the DAG builds wave 1. For wave 2 run `build_employee_churn_features.py` by hand
 (section 3) with `--cutoff-wave 2` and the last loaded date as `--batch-date`. Wait until 2026-05-28 is loaded: before
 that, the label is still NULL for everyone who has not left. Its checks are stored as
 `gold_employee_churn_features_wave_2`. If one fails, the job stops, but the DAG's Gold gate ignores it: fix the cause and run the job again by hand with the same `--batch-date`.
 
-**Holdout (`2026-07-20` to `2026-09-27`):** same command with those dates, on top of the 200 days. In an empty
+**Holdout (`2026-07-20` to `2026-09-27`):** same command with those dates, on top of the 200 days. If the Airflow
+database still has older test runs, check `list-runs` first: when the latest one did not succeed, the first holdout
+date waits for it forever. Then add `--ignore-first-depends-on-past` (`-I`) to the first holdout backfill. In an empty
 lakehouse wave 1 is missing and no churn features are built.
 
 ---

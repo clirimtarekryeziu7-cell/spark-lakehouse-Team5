@@ -48,6 +48,7 @@ EXPECTED_TABLES: dict[str, tuple[str, ...]] = {
         "gold_department_finance",
         "gold_project_profitability",
         "gold_project_profitability_summary",
+        "gold_client_engagement",
     ),
 }
 # Only once Bronze holds `employee_surveys`.
