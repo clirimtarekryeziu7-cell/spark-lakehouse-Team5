@@ -546,7 +546,7 @@ rows were run before `gold_client_engagement` and the new `silver_clients` check
 | Stopped by force during Jan 2, then the same command again | Jan 1 skipped, Jan 2 started again. All 29 tables match an uninterrupted run of Jan 1–3: same rows and content apart from timestamps and run ids, 313 audit rows in both. Only Finance Gold sums differ, by less than 0.0000001 EUR (order in which Spark adds doubles) |
 | `gold_client_engagement` (added 2026-12-14 after PR #17) | Jan 4 run on top of a lakehouse with Jan 1–3: the three finished dates were skipped and all gates passed. The Gold gate expects the new table; it has 3,730 rows from 11,922 CRM events. 9 minutes, 2 of them for Gold |
 | 200 days (Li, 2026-12-14, MacBook Air M4, `local[8]`, 6 GB driver, at `0db7f83`) | 200 dates in one call, no error, all Bronze, Silver and Gold gates passed. 2 hours: median 36 s per date, last date 81 s with Gold; the slowest job took 10 s. Results: §7 |
-| Tests | `tests/test_run_backfill.py`, 8 passed: every Silver and Gold job of the DAG is included, order, Gold after the last date, restart after a failed job or gate, gaps and missing files stop the run before it starts |
+| Tests | `tests/test_run_backfill.py`, 9 passed: every Silver and Gold job of the DAG is included, each called with the right date, folders and run id, order, Gold after the last date, restart after a failed job or gate, gaps and missing files stop the run before it starts |
 
 Not covered: a comparison with Airflow's output for the same dates.
 
@@ -556,10 +556,11 @@ The 200-day lakehouse from §6.4 (`lakehouse/full200`), checked 2026-12-15 with 
 
 | Check | Expected | Result |
 | :--- | ---: | :---: |
-| All checks on 200 days / on the first 14 dates (`--days 14`) | – | 71 of 71 / 60 of 60 passed ✅ |
+| All checks on 200 days / on the first 14 dates (`--days 14`) | – | 74 of 74 / 61 of 61 passed ✅ |
 | Raw rows in Bronze, all 10 tables; batch dates of the daily tables | 1,516,871; 200 (fx 142, surveys 16) | equal ✅ |
-| Bronze rows = Silver + quarantine (timesheets, invoices, expenses, CRM events) | 0 lost | 0 ✅ |
+| Bronze rows = Silver + quarantine (timesheets, invoices, expenses, CRM events, survey responses) | 0 lost | 0 ✅ |
 | SCD2 versions / employees / departures / first departure | 1,399 / 1,200 / 113 / 2026-02-24 | equal ✅ |
+| SCD2 versions with the same `emp_id` and `valid_from` | 0 | 0 ✅ |
 | Timesheets after a departure, quarantined | 4,035 | 4,035 ✅ |
 | `silver_fx_rates_daily` rows, NULL rates | 1,200, 0 | 1,200, 0 ✅ |
 | Orphan invoices quarantined; distinct `exp_id` | 648; 92,264 | equal ✅ |
@@ -567,7 +568,7 @@ The 200-day lakehouse from §6.4 (`lakehouse/full200`), checked 2026-12-15 with 
 | Valid survey responses | 1,943 | 1,943 ✅ |
 | Gold = Silver: CRM events, expenses, invoice revenue (EUR), survey respondents | difference 0 | 0 ✅ |
 | `gold_client_engagement` rows | 188,326 | 188,326 ✅ |
-| Churn wave 1: employees, cut-off, open labels, leavers | 1,200, 2026-01-17, 0, about 40 | 1,200, 2026-01-17, 0, 40 ✅ |
+| Churn wave 1: employees, cut-off, open labels, leavers | 1,200, 2026-01-17, 0, 35–45 (about 40 from the landing files) | 1,200, 2026-01-17, 0, 40 ✅ |
 | Failed ERROR checks; a check stored twice for one table and date | 0; 0 | 0; 0 ✅ |
 
 The first 14 dates also give the exact SANITY_CHECKS §1 numbers, e.g. 26,711 valid timesheets, 84 FX rows, 43 orphan

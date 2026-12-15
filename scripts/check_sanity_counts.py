@@ -7,7 +7,8 @@
 on the 200-day lakehouse. Tables rebuilt from all dates (SCD2, Gold) are only checked with
 --days 200.
 Expected values come from SANITY_CHECKS §1 and, where it gives none, from docs/qa_verification.md.
-Status: PASS, FAIL, INFO (no expected value), SKIP (table missing). Exit 1 if anything FAILs.
+Status: PASS, FAIL, INFO (no expected value), SKIP (table missing). Exit 1 if anything FAILs or
+is skipped; `--allow-skip` accepts missing tables, e.g. a lakehouse without Finance Silver.
 """
 
 from __future__ import annotations
@@ -48,6 +49,7 @@ RECONCILE = {
     "invoices": ("silver_invoices", "invoices"),
     "expenses": ("silver_expenses", "expenses"),
     "crm_events": ("silver_crm_events", "crm_events"),
+    "employee_surveys": ("silver_survey_responses", "survey_responses"),
 }
 UNIQUE = {
     "silver_timesheets": "ts_id",
@@ -64,7 +66,7 @@ class Checker:
     def __init__(self, root: Path, days: int) -> None:
         self.root, self.days, self.rows = root, days, []
         self.db = duckdb.connect()
-        self.db.execute("LOAD delta")
+        self.db.execute("INSTALL delta; LOAD delta")
 
     def path(self, table: str) -> Path:
         return self.root / table
@@ -290,6 +292,13 @@ def employees(c: Checker) -> None:
     c.check("HR", "employees", [t], f"SELECT COUNT(DISTINCT emp_id) FROM {src}", 1_200)
     c.check(
         "HR",
+        "versions with the same emp_id and valid_from",
+        [t],
+        f"SELECT COUNT(*) - COUNT(DISTINCT (emp_id, valid_from)) FROM {src}",
+        0,
+    )
+    c.check(
+        "HR",
         "departures",
         [t],
         f"SELECT COUNT(DISTINCT emp_id) FROM {src} WHERE termination_date IS NOT NULL",
@@ -394,6 +403,7 @@ def gold(c: Checker) -> None:
         "churn wave 1 leavers (about 40 from landing)",
         [ch],
         f"SELECT SUM(churned_within_quarter) FROM {wave1}",
+        (35, 45),
     )
     at = g("gold_hr_attrition")
     c.check(
@@ -465,6 +475,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("lakehouse", type=Path)
     parser.add_argument("--days", type=int, choices=(14, 200), default=200)
+    parser.add_argument("--allow-skip", action="store_true", help="Exit 0 when tables are missing.")
     args = parser.parse_args()
     if not (args.lakehouse / "bronze").is_dir():
         sys.exit(f"{args.lakehouse} has no bronze folder: point to the lakehouse root.")
@@ -497,7 +508,8 @@ def main() -> int:
         print(f"  {status:4}  {name:<{width}}  expected {shown:>12}  got {got:>14}  {note}")
     counts = {s: sum(r[4] == s for r in c.rows) for s in ("PASS", "FAIL", "INFO", "SKIP")}
     print("\n" + ", ".join(f"{n} {s}" for s, n in counts.items()), f"({args.days} days)")
-    return 1 if counts["FAIL"] else 0
+    # A missing table is no proof that the lakehouse is fine.
+    return 1 if counts["FAIL"] or (counts["SKIP"] and not args.allow_skip) else 0
 
 
 if __name__ == "__main__":

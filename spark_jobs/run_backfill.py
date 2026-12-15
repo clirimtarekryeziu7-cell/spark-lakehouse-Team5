@@ -185,7 +185,7 @@ def main() -> None:
     spark.sparkContext.setLogLevel("ERROR")
     try:
         for i, day in enumerate(days, start=1):
-            run_id = f"backfill__{day}"
+            run_id = f"backfill-runner__{day}"  # not like Airflow's own `backfill__` runs
             steps = daily_steps(spark, day, args.landing_root, root, run_id)
             if args.gold_every_day or i == len(days):
                 steps += gold_steps(spark, day, root, run_id)

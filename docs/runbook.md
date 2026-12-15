@@ -146,7 +146,8 @@ docker compose run --rm --no-deps -e SPARK_MASTER_URL="local[8]" spark-master py
 - **Time:** 3–6 minutes per date on a 4-core laptop (Jan 1–12); one date in its own call took 9 minutes, 2 of them for Gold. All 200 dates took **2 hours** on a MacBook Air M4
   (`local[8]`, `--driver-memory 6g`): 36 s per date, the last one 81 s with Gold. No job took longer than 10 s.
 - **Check the result:** `uv run python scripts/check_sanity_counts.py lakehouse/full200 --days 200` compares it with
-  `docs/SANITY_CHECKS.md` in a few seconds (`--days 14` for the first 14 dates). It only reads.
+  `docs/SANITY_CHECKS.md` in a few seconds (`--days 14` for the first 14 dates). It only reads. It exits with 1 if a
+  check fails or a table is missing (`--allow-skip` accepts missing tables).
 
 **Churn features for wave 2:** the DAG builds wave 1. For wave 2 run `build_employee_churn_features.py` by hand
 (section 3) with `--cutoff-wave 2` and the last loaded date as `--batch-date`. Wait until 2026-05-28 is loaded: before

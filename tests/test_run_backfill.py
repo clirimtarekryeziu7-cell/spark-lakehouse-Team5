@@ -70,6 +70,37 @@ def test_runs_every_job_of_the_dag() -> None:
         assert position[first] < position[then], (first, then)
 
 
+def test_every_step_calls_its_job_with_the_right_arguments(monkeypatch) -> None:
+    """Swapped or missing arguments would write the wrong date, folder or run id."""
+    calls: dict[str, tuple] = {}
+
+    def recorder(name: str):
+        return lambda *args: calls.__setitem__(name, args)
+
+    monkeypatch.setattr(backfill, "ingest_clients", recorder("ingest_clients"))
+    for job in (*backfill.BRONZE, *backfill.SILVER, *backfill.GOLD, backfill.dq_bronze_gate):
+        name = "transform_clients" if job is backfill.transform_clients else "run"
+        monkeypatch.setattr(job, name, recorder(backfill._name(job)))
+    monkeypatch.setattr(
+        backfill.dq_layer_gate,
+        "run",
+        lambda s, layer, *a: calls.__setitem__(f"dq_{layer}_gate", (s, *a)),
+    )
+
+    spark, day, landing, root, run_id = object(), "2026-01-05", "/landing", "/lh", "r1"
+    steps = backfill.daily_steps(spark, day, landing, root, run_id)
+    steps += backfill.gold_steps(spark, day, root, run_id)
+    for _, job in steps:
+        job()
+
+    assert set(calls) == {name for name, _ in steps}
+    for name, args in calls.items():
+        if name.startswith("ingest_"):
+            assert args == (spark, day, landing, root), name
+        else:  # Silver, Gold and the gates
+            assert args == (spark, day, root, run_id), name
+
+
 @pytest.fixture
 def run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Run `main()` without Spark; returns the steps of the call. `fail` is a step that fails."""
