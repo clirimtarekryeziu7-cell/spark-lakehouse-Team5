@@ -20,7 +20,7 @@
 | Gold | `gold_department_finance` | Cli | Done — incl. headcount & utilization, verified on 14-day slice in Docker (§4.3); 200 days: all gates passed, expenses Gold = Silver (§7) |
 | Gold | `gold_client_engagement` | Li | Done — verified on 14-day slice and 200 days (§6.3) |
 | DQ | DQ gate tasks (`dq_bronze_gate`, `dq_silver_gate`, `dq_gold_gate`) wiring | Hnin | Done — §6.2 |
-| Orchestration | DAG wiring, backfill idempotency | Hnin | All jobs wired; verified on Jan 8–10, before `gold_project_profitability` and `gold_client_engagement` were added (§6.2); backfill runner checked on Jan 1–12 (§6.4); 200 days with the runner, all gates passed (§6.4, §7); not yet run through Airflow on a late date (planned) |
+| Orchestration | DAG wiring, backfill idempotency | Hnin | All jobs wired; verified on Jan 8–10, before `gold_project_profitability` and `gold_client_engagement` were added (§6.2); backfill runner checked on Jan 1–12 (§6.4); 200 days with the runner, all gates passed (§6.4, §7); Jul 19 run again with Airflow on a copy of the 200 days, all 25 tasks passed and the §7 checks still pass (§6.2) |
 | Reporting | View 2 (HR, Attrition & eNPS) | Hnin | Done — checked on the 14-day slice and 200 days (§7) |
 | Reporting | View 4 (Pipeline & Data Quality) | Hnin | Done — checked on the 14-day audit table; loads on the 200 days (§7) |
 | Reporting | View 1 (Finance & Project Profitability) | Cli | Built; smoke-tested (`tests/test_reporting_finance.py`) and checked on the 14-day real data |
@@ -483,8 +483,8 @@ Not covered: the holdout (the teacher's 70 days, runbook §8).
 
 ### 6.2 Airflow DAG & DQ gates (Hnin)
 
-Run on 2026-12-13 with `airflow dags backfill` (LocalExecutor, Spark master + 1 worker) into an empty lakehouse and its
-own Airflow database. Design: `docs/architecture.md` §7.1.
+Run with `airflow dags backfill` (LocalExecutor, Spark master + 1 worker): on 2026-12-13 into an empty lakehouse and its
+own Airflow database; the Jul 19 rows on 2026-12-15 on a copy of the 200 days. Design: `docs/architecture.md` §7.1.
 
 | Check | Result |
 | :--- | :--- |
@@ -495,12 +495,14 @@ own Airflow database. Design: `docs/architecture.md` §7.1.
 | `gold_client_engagement` (added 2026-12-14 after PR #17) | The job and both gates run for Jan 3 with the DAG's arguments on 3 days of data, outside Airflow: the Gold gate stops while `gold_client_engagement` has no results from this run and passes with all 4 tables. The Silver gate also passes with the new `silver_clients` checks (PR #18) |
 | A failed task blocks the rest | In a first attempt all Bronze jobs failed (next row): 2 retries each (retries was 2 then, now 1), everything after them `upstream_failed`, nothing further ran |
 | Airflow and Spark user | Airflow ran as 50000 and the worker as 185, so no job could write. Now both are 185. Start on an empty database checked: admin user is created (with the old `airflow-init` it was not, while init still exited 0) |
+| Jul 19 again, on a copy of the 200-day lakehouse from §6.4 (2026-12-15, Windows laptop, at `ed2f53c`) | The copy is in `lakehouse/` (the DAG's folder); `lakehouse/full200` was not changed. Jul 19 was already done by `run_backfill.py`, so this repeats a finished date with all 25 tasks, including `gold_project_profitability` and `gold_client_engagement`. All succeeded: the 5 Bronze jobs on their third try (next row), the others on the first. 3 h 50 min (Bronze 13 min, Bronze gate 20, Silver 97, Silver gate 6, Gold 88, Gold gate 6). Afterwards `scripts/check_sanity_counts.py` on the copy still gives 74 of 74 (and 8 INFO), with no check stored twice for the same table and date; row counts per table were not compared before and after, as they were for Jan 9. Why it was so slow was not measured. Probably reading Delta files through the Windows Docker folder: the tables have about 88,000 files and the `dq_audit_results` log 2,034 commits. On the same laptop Jan 8–10 took 24–36 minutes in an almost empty lakehouse; on the Mac the runner needed 81 s for Jul 19 (§6.4) |
+| Old `.env` with `AIRFLOW_UID=50000` | Happened again in the first attempt of the Jul 19 run: the 5 Bronze jobs failed twice each (1 retry) with `Permission denied` on `lakehouse/spark-events` while Spark was starting, before any table was written, and nothing after them ran. Fixed as in `docs/runbook.md` §1 (`AIRFLOW_UID=185`, empty `./logs`, restart), then the same run was started again with `--reset-dagruns` |
 | Tests | `test_dag_landing.py` (3), `test_dq_layer_gate.py` (10), `test_dag_structure.py` (10, needs the Airflow image, skipped in CI) |
 | QA review | `lakehouse-qa-reviewer`: 1 blocker (`airflow-init`, above) and gate gaps fixed: partial re-run of Jan 1–8, empty `silver_clients` / `silver_projects`, churn features without wave 1 |
 
-Not covered: `gold_project_profitability` and `gold_client_engagement` in a real Airflow run, native Linux, and a gate stopping a real Airflow
-run on bad data (only tested in pytest); `depends_on_past` on `dq_silver_gate` (added after the review of PR #16, only
-checked in Airflow's code and `test_dag_structure.py`). The run was made before PR #14 (clients are checked before they are written,
+Not covered: native Linux, a gate stopping a real Airflow run on bad data (only tested in pytest), and a late date that
+Airflow runs first (Jul 19 had already been run by `run_backfill.py`); `depends_on_past` on `dq_silver_gate` (added after the review of PR #16, only
+checked in Airflow's code and `test_dag_structure.py`; the Jul 19 run used `-I`, which skips it). The Jan 8–10 runs were made before PR #14 (clients are checked before they are written,
 `expected_schema` for the CRM tables), the PR #13 review fixes (same HR Gold rows on the 14 days, 16 more audit rows) and PR #18 (`silver_clients`: duplicates go to
 quarantine, 3 more audit rows).
 
@@ -571,7 +573,7 @@ rows were run before `gold_client_engagement` and the new `silver_clients` check
 | 200 days (Li, 2026-12-14, MacBook Air M4, `local[8]`, 6 GB driver, at `0db7f83`) | 200 dates in one call, no error, all Bronze, Silver and Gold gates passed. 2 hours: median 36 s per date, last date 81 s with Gold; the slowest job took 10 s. Results: §7 |
 | Tests | `tests/test_run_backfill.py`, 9 passed: every Silver and Gold job of the DAG is included, each called with the right date, folders and run id, order, Gold after the last date, restart after a failed job or gate, gaps and missing files stop the run before it starts |
 
-Not covered: a comparison with Airflow's output for the same dates.
+Not covered: a table-by-table comparison with Airflow's output for the same dates. Possible now for Jul 19: `lakehouse/full200` has the runner's version, `lakehouse/` the Airflow version (§6.2).
 
 ## 7. Full 200-day backfill & holdout readiness
 The 200-day lakehouse from §6.4 (`lakehouse/full200`), checked 2026-12-15 with `scripts/check_sanity_counts.py`
