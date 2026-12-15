@@ -43,7 +43,7 @@ TEST_TABLE = "gold/gold_employee_churn_features_eval"
 TRAIN_WAVE = 1
 LABEL = "churned_within_quarter"
 SEED = 42
-MIN_LEAVERS = 10  # fewer than 2 per fold say nothing
+MIN_LEAVERS = 10  # below this a ROC-AUC says almost nothing
 
 # Not used: `emp_id` and `manager_id` (names, not properties), `hourly_rate_eur` (already in
 # `compa_ratio`), and the counts `days_worked`, `total_hours` and `weekend_days_worked`: they grow
@@ -162,7 +162,10 @@ def evaluate(
                 "test_roc_auc_low": low,
                 "test_roc_auc_high": high,
                 "test_average_precision": average_precision_score(y_test, scores),
-                "leavers_in_top_10_percent": y_test[top].sum() / y_test.sum(),
+                # Of all leavers, the share among the 10% highest scores (recall).
+                "share_of_leavers_in_top_10_percent": y_test[top].sum() / y_test.sum(),
+                # Of the 10% highest scores, the share that left (precision).
+                "leaver_rate_in_top_10_percent": y_test[top].mean(),
             }
         )
         drop = permutation_importance(
