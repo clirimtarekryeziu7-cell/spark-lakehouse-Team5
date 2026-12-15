@@ -3,9 +3,13 @@
 - **Training data:** `gold_employee_churn_features`, survey wave 1 (cut-off 2026-01-17).
 - **Test data:** a later snapshot from `gold_employee_churn_features_eval` (default cut-off
   2026-04-21). It starts after the last training label is known, so this is an out-of-time test.
-- **Models:** logistic regression (linear), random forest and gradient boosting (non-linear), with
-  fixed settings. The best model is the one with the highest cross-validated ROC-AUC on the
-  training data; the test data never takes part in that choice.
+- **Models:** logistic regression (linear), random forest and gradient boosting (non-linear), all
+  with fixed settings and compared on the test. Isolation Forest is an extra comparison: it never
+  sees a label and only scores how unusual an employee is.
+- **No random cross-validation and no tuning:** churn is a question of time, so models are only
+  compared out-of-time. A time-based validation period would have to end before the test starts on
+  2026-04-21, and only about 40 employees leave before then (the first on 2026-02-24): too few to
+  tune or choose a model on. So nothing is chosen; all four results are reported.
 - **Feature importance:** how much the test ROC-AUC drops when one feature is shuffled.
 
 Only totals are written, to `<lakehouse>/ml/churn_model/test_cutoff=<date>/` (`metrics.csv`,
@@ -24,12 +28,11 @@ import numpy as np
 import pandas as pd
 import sklearn
 from sklearn.compose import make_column_transformer
-from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
+from sklearn.ensemble import GradientBoostingClassifier, IsolationForest, RandomForestClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.inspection import permutation_importance
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import average_precision_score, roc_auc_score
-from sklearn.model_selection import RepeatedStratifiedKFold, cross_val_score
 from sklearn.pipeline import Pipeline, make_pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
@@ -61,13 +64,15 @@ FEATURES = NUMERIC + CATEGORICAL
 
 
 def models() -> dict[str, Pipeline]:
-    """The three candidates. Missing survey answers get the median of the training data."""
+    """The four models. Missing survey answers get the median of the training data."""
     classifiers = {
         "logistic_regression": LogisticRegression(C=0.1, max_iter=2000),
         "random_forest": RandomForestClassifier(300, min_samples_leaf=10, random_state=SEED),
         "gradient_boosting": GradientBoostingClassifier(
             n_estimators=100, learning_rate=0.05, max_depth=2, subsample=0.8, random_state=SEED
         ),
+        # Unsupervised: learns what a usual employee looks like, never who left.
+        "isolation_forest": IsolationForest(n_estimators=300, random_state=SEED),
     }
     return {
         name: make_pipeline(
@@ -111,6 +116,17 @@ def check_snapshots(train: pd.DataFrame, test: pd.DataFrame) -> None:
         raise SystemExit(f"Not out-of-time: test starts {cutoff}, training labels end {known}.")
 
 
+def risk(model: Pipeline, rows: pd.DataFrame) -> np.ndarray:
+    """Higher = more likely to leave. For Isolation Forest: how unusual the employee is."""
+    if hasattr(model[-1], "predict_proba"):
+        return model.predict_proba(rows)[:, 1]
+    return -model.score_samples(rows)
+
+
+def test_auc(model: Pipeline, rows: pd.DataFrame, labels: np.ndarray) -> float:
+    return roc_auc_score(labels, risk(model, rows))
+
+
 def auc_interval(labels: np.ndarray, scores: np.ndarray, rounds: int = 2000) -> tuple[float, float]:
     """95% bootstrap interval of the ROC-AUC, drawn within leavers and stayers."""
     rng = np.random.default_rng(SEED)
@@ -125,26 +141,23 @@ def auc_interval(labels: np.ndarray, scores: np.ndarray, rounds: int = 2000) -> 
 
 
 def evaluate(
-    train: pd.DataFrame, test: pd.DataFrame, repeats: int = 5, shuffles: int = 20
+    train: pd.DataFrame, test: pd.DataFrame, shuffles: int = 20
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """(metrics per model, importance per model and feature)."""
     check_snapshots(train, test)
     train, test = prepare(train), prepare(test)
     y_train, y_test = (rows[LABEL].to_numpy(dtype=int) for rows in (train, test))
-    folds = RepeatedStratifiedKFold(n_splits=5, n_repeats=repeats, random_state=SEED)
 
     metrics, importances = [], []
     for name, model in models().items():
-        cv = cross_val_score(model, train[FEATURES], y_train, cv=folds, scoring="roc_auc")
-        model.fit(train[FEATURES], y_train)
-        scores = model.predict_proba(test[FEATURES])[:, 1]
+        model.fit(train[FEATURES], y_train)  # Isolation Forest ignores the labels
+        scores = risk(model, test[FEATURES])
         low, high = auc_interval(y_test, scores)
         top = np.argsort(-scores, kind="stable")[: max(1, len(scores) // 10)]
         metrics.append(
             {
                 "model": name,
-                "cv_roc_auc": cv.mean(),
-                "cv_roc_auc_sd": cv.std(),
+                "uses_labels": name != "isolation_forest",
                 "test_roc_auc": roc_auc_score(y_test, scores),
                 "test_roc_auc_low": low,
                 "test_roc_auc_high": high,
@@ -153,7 +166,7 @@ def evaluate(
             }
         )
         drop = permutation_importance(
-            model, test[FEATURES], y_test, scoring="roc_auc", n_repeats=shuffles, random_state=SEED
+            model, test[FEATURES], y_test, scoring=test_auc, n_repeats=shuffles, random_state=SEED
         )
         importance = pd.DataFrame(
             {
@@ -170,7 +183,6 @@ def evaluate(
         importances.append(importance)
 
     result = pd.DataFrame(metrics)
-    result.insert(1, "best_on_training", result["cv_roc_auc"] == result["cv_roc_auc"].max())
     for name, rows, labels in (("train", train, y_train), ("test", test, y_test)):
         result[f"{name}_cutoff"] = str(rows["cutoff_date"].iloc[0])[:10]
         result[f"{name}_label_end"] = str(rows["label_horizon_end"].iloc[0])[:10]
@@ -207,9 +219,12 @@ def main() -> None:
 
     with pd.option_context("display.width", 200, "display.max_columns", None):
         print(metrics.round(3).T.to_string(header=False))
-        best = metrics.loc[metrics["best_on_training"], "model"].iloc[0]
-        print(f"\nTop features of {best}:")
-        print(importance[importance["model"] == best].head(10).round(4).to_string(index=False))
+        for name in metrics["model"]:
+            print(f"\nTop features of {name}:")
+            top = importance[importance["model"] == name].head(
+                10 if name == "logistic_regression" else 5
+            )
+            print(top.dropna(axis=1, how="all").round(4).to_string(index=False))
     print(f"\nWritten to {out}")
 
 

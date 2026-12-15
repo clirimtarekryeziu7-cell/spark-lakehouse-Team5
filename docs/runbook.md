@@ -172,12 +172,16 @@ Needs the Gold tables of the full 200 days (section 4; `lakehouse/full200` below
 # 1. Test snapshot: cut-off 2026-04-21, labels until 2026-07-19
 docker compose run --rm --no-deps -e SPARK_MASTER_URL="local[4]" spark-master python3 /opt/workspace/spark_jobs/gold/build_employee_churn_features.py --batch-date 2026-07-19 --cutoff-date 2026-04-21 --lakehouse-root /opt/workspace/lakehouse/full200
 
-# 2. Train and test the three models (on the host, no Docker)
+# 2. Train and test the four models (on the host, no Docker, about 2 minutes)
 uv run python -m ml.train_churn_model --lakehouse-root lakehouse/full200
+
+# Optional: describe the training snapshot (totals only)
+uv run python -m ml.explore_churn_features --lakehouse-root lakehouse/full200
 ```
 
 The script prints ROC-AUC and the top features and writes `metrics.csv` and `feature_importance.csv` to
 `<lakehouse>/ml/churn_model/test_cutoff=<date>/`. A new run replaces only the files of the same test date.
+The exploration writes to `<lakehouse>/ml/churn_model/eda/`.
 
 **Holdout:** after loading the 70 days, run step 1 with `--batch-date 2026-09-27 --cutoff-date 2026-07-20 --label-days 70`
 and step 2 with `--test-cutoff 2026-07-20`.

@@ -13,7 +13,7 @@ import pandas as pd  # noqa: E402
 
 from ml import train_churn_model as churn  # noqa: E402
 
-FAST = {"repeats": 1, "shuffles": 2}
+FAST = {"shuffles": 2}
 
 
 def snapshot(cutoff: str, label_end: str, seed: int, n: int = 300) -> pd.DataFrame:
@@ -59,13 +59,21 @@ def result(train, test):
     return churn.evaluate(train, test, **FAST)
 
 
-def test_all_three_models_find_the_real_signal(result) -> None:
+def test_the_three_supervised_models_find_the_real_signal(result) -> None:
     metrics, importance = result
-    assert list(metrics["model"]) == ["logistic_regression", "random_forest", "gradient_boosting"]
-    assert (metrics["test_roc_auc"] > 0.85).all()
+    assert list(metrics["model"]) == [
+        "logistic_regression",
+        "random_forest",
+        "gradient_boosting",
+        "isolation_forest",
+    ]
+    assert list(metrics["uses_labels"]) == [True, True, True, False]
+    supervised = metrics[metrics["uses_labels"]]
+    assert (supervised["test_roc_auc"] > 0.85).all()
     assert (metrics["test_roc_auc_low"] <= metrics["test_roc_auc"]).all()
     assert (metrics["test_roc_auc"] <= metrics["test_roc_auc_high"]).all()
-    assert set(importance.loc[importance["rank"] == 1, "feature"]) == {"months_since_promotion"}
+    top = importance[importance["model"] != "isolation_forest"]
+    assert set(top.loc[top["rank"] == 1, "feature"]) == {"months_since_promotion"}
     weights = importance[importance["model"] == "logistic_regression"].set_index("feature")
     assert weights.loc["months_since_promotion", "coefficient"] > 0  # waiting longer, more risk
 
@@ -89,11 +97,21 @@ def test_output_has_no_employees(result) -> None:
         assert not table.astype(str).apply(lambda c: c.str.match(r"E\d{4}$")).any().any()
 
 
-def test_test_labels_do_not_change_the_choice_of_the_model(train, test, result) -> None:
+def test_models_learn_only_from_the_training_snapshot(train, test, result) -> None:
+    """Flipping every test label must mirror each test ROC-AUC: the models never saw them."""
     flipped = test.assign(churned_within_quarter=1 - test["churned_within_quarter"])
     metrics, _ = churn.evaluate(train, flipped, **FAST)
-    columns = ["model", "best_on_training", "cv_roc_auc"]
-    pd.testing.assert_frame_equal(metrics[columns], result[0][columns])
+    sums = metrics["test_roc_auc"] + result[0]["test_roc_auc"]
+    assert sums.round(9).eq(1).all()
+
+
+def test_isolation_forest_ignores_the_training_labels(train, test, result) -> None:
+    flipped = train.assign(churned_within_quarter=1 - train["churned_within_quarter"])
+    metrics, _ = churn.evaluate(flipped, test, **FAST)
+    forest = metrics["model"] == "isolation_forest"
+    assert (
+        metrics.loc[forest, "test_roc_auc"].item() == result[0].loc[forest, "test_roc_auc"].item()
+    )
 
 
 def test_an_empty_feature_does_not_shift_the_coefficients(train, test) -> None:
@@ -128,3 +146,16 @@ def test_missing_table_is_explained(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("LAKEHOUSE_ROOT", str(tmp_path))
     with pytest.raises(SystemExit, match="does not exist yet"):
         churn.load_snapshots("2026-04-21")
+
+
+def test_exploration_uses_totals_only(train) -> None:
+    from ml.explore_churn_features import explore
+
+    tables = explore(train.assign(churn_type="voluntary"))
+    overview = tables["overview"].iloc[0]
+    assert overview["leavers"] == train["churned_within_quarter"].sum()
+    top = tables["features"].iloc[0]
+    assert top["feature"] == "months_since_promotion" and top["auc_alone"] > 0.8
+    assert tables["groups"]["employees"].sum() == 3 * len(train)  # three groupings
+    for table in tables.values():
+        assert "emp_id" not in table.columns
