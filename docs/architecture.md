@@ -33,7 +33,7 @@ flowchart LR
 | **Bronze (Daily Batch)** | `lakehouse/bronze/<table>` | `_batch_date` | Atomic `overwrite` + `replaceWhere _batch_date = DATE '<d>'` (`spark_jobs/common/io.py::replace_partition`). If an optional landing file is absent (weekend `fx_rates`, non-wave `employee_surveys`) the run is a no-op and Bronze is left untouched — a vanished/wiped landing file never erases raw history (a WARN is logged if Bronze already holds that date). A missing mandatory file fails the job. Withdrawing a delivered partition is a deliberate manual step (runbook §7). |
 | **Silver** | `lakehouse/silver/<table>` | <!-- TODO --> | <!-- TODO --> |
 | ↳ `silver_employees_scd2` | `lakehouse/silver/silver_employees_scd2` | None | Full recompute from all Bronze snapshots + overwrite, after the ERROR checks pass (§3). Quarantine `silver_quarantine/employees` is rebuilt with it (partitioned by `_batch_date`). |
-| ↳ `silver_timesheets` | `lakehouse/silver/silver_timesheets` | `_batch_date` | Per batch: dedup + validate, ERROR checks, then `replace_partition` for `silver_quarantine/timesheets` and Silver (two commits; if the second fails, re-run the date). Quarantine rows keep the Bronze values after trimming (blank → NULL); the raw row stays in Bronze. Needs `silver_employees_scd2` (termination check) and `silver_projects` (`unknown_project_id`: a timesheet on a project Silver quarantined is quarantined too) first; DAG wiring is Phase 5. |
+| ↳ `silver_timesheets` | `lakehouse/silver/silver_timesheets` | `_batch_date` | Per batch: dedup + validate, ERROR checks, then `replace_partition` for `silver_quarantine/timesheets` and Silver (two commits; if the second fails, re-run the date). Quarantine rows keep the Bronze values after trimming (blank → NULL); the raw row stays in Bronze. Needs `silver_employees_scd2` (termination check) and `silver_projects` (`unknown_project_id`: a timesheet on a project Silver quarantined is quarantined too) first. |
 | ↳ `silver_survey_responses`, `silver_survey_answers` | `lakehouse/silver/silver_survey_*` | `_batch_date` | Per batch (`transform_surveys.py`): ERROR checks, then `replace_partition` for both quarantine tables (`silver_quarantine/survey_responses`, `/survey_answers`) and both Silver tables (4 commits; if one fails, re-run the date). Non-wave dates clear their (empty) partitions. Needs `silver_employees_scd2` first (`unknown_emp_id`). Before the first wave (no Bronze table yet) the job is a no-op and writes no audit rows. Quarantine rows keep the Bronze values after trimming. **For Gold:** answers carry `survey_date` (and `survey_wave`), so filter or place them in time on that. Never inner-join them to responses: a response quarantined only for its eNPS value keeps its valid answers, which have no parent row in Silver (99 answers over the 200 days). **Upgrade:** a `silver_survey_answers` table built before `survey_date` existed rejects the new column. Re-run every loaded date once with `--conf spark.databricks.delta.schema.autoMerge.enabled=true`; until a date is re-run, its `survey_date` is NULL. |
 | ↳ `silver_fx_rates_daily` | `lakehouse/silver/silver_fx_rates_daily` | `_batch_date` | Per batch: one row per currency pair for the batch date (calendar spine + forward-fill from rates dated on or before it), DQ gate, then `replace_partition`. Quarantine `silver_quarantine/fx_rates`. |
 | ↳ `silver_expenses`, `silver_invoices` | `lakehouse/silver/silver_<table>` | `_batch_date` | Per batch: validate, dedup, EUR conversion, quarantine + audit, DQ gate, then `replace_partition` for Silver. Quarantine `silver_quarantine/expenses`, `silver_quarantine/invoices`. Run by `transform_invoices_expenses.py` (expenses first). Need `silver_fx_rates_daily`; invoices also need `silver_projects`. |
@@ -280,7 +280,7 @@ batch (§4.3 wording); tables with duplicates also report them separately as `du
 | Layer | Table | Check Name | Severity | Rule / Threshold | Action on Failure |
 | :--- | :--- | :--- | :---: | :--- | :--- |
 | Bronze | `employees`, `timesheets`, `invoices`, `expenses`, `crm_events` | `non_empty_partition` | `ERROR` | `_batch_date` partition has > 0 rows | Fail `dq_bronze_gate` |
-| Bronze | `fx_rates` | `non_empty_partition` | `ERROR` | > 0 rows on weekdays; empty allowed Sat/Sun (§4.3 hard check). The ingest job only logs a WARN for a missing weekday file; this gate is what stops the pipeline, so the failure lands in `dq_audit_results`. A weekday holiday in the holdout would need a holiday allow-list here. | Fail `dq_bronze_gate` |
+| Bronze | `fx_rates` | `non_empty_partition` | `ERROR` | > 0 rows on weekdays; empty allowed Sat/Sun (§4.3 hard check). The ingest job only logs a WARN for a missing weekday file; this gate stops the pipeline. In the DAG, `sense_landing_files` already stops earlier when the file never arrives (no audit row then). A weekday holiday in the holdout would need an allow-list in both places. | Fail `dq_bronze_gate` |
 | Bronze | all tables with `_corrupt_record` (all except `clients`, `timesheets`) | `corrupt_records` | `WARN` | `_corrupt_record IS NOT NULL` count = 0 (malformed source rows kept in Bronze; "zero silent data loss") | Log; Silver quarantines them with `malformed_record` |
 | Bronze | `clients`, `projects`, `survey_questions` | `non_empty_partition` | `ERROR` | Snapshot has > 0 rows | Fail `dq_bronze_gate` |
 | Bronze | all 10 tables (`employee_surveys` only gets this one) | `row_count` | `INFO` | Always `PASS`; `total_count` = rows in the batch (feeds dashboard view 4) | Log only |
@@ -366,8 +366,8 @@ batch (§4.3 wording); tables with duplicates also report them separately as `du
 | Gold | `gold_employee_churn_features` | `compa_ratio_not_null` | `WARN` | Rows without a `compa_ratio` > 0 | Log |
 | Gold | `gold_hr_attrition` | `expected_schema`, `unique_department_work_mode_compa_ratio_bucket_survey_wave`, `compa_bucket_not_null`, `attrition_rate_in_range` | `ERROR` | Schema; cell key unique; every employee bucketed (a NULL `compa_ratio` would drop out of the breakdown, so ERROR here, WARN in the churn table where the row still exists); rates within [0, 1] | Fail task |
 | Gold | `gold_survey_comments` | `expected_schema`, `not_null_comment_text`, `unique_comment_id`, `comment_reconciliation` | `ERROR` | Schema; text present; one row per comment; every Silver comment reaches Gold | Fail task |
-| Gold | `gold_employee_churn_features_wave_<n>` | same checks as `gold_employee_churn_features` | – | Audit name of a churn run for a later wave (`--cutoff-wave n`). The audit writer replaces all rows of a table and batch date, so under one name it would delete the results of wave 1 | – |
-| Gold | all four | `row_count` | `INFO` | Rows written | Log only |
+| Gold | `gold_employee_churn_features_wave_<n>` | same checks as `gold_employee_churn_features` | – | Audit name of a churn run for a later wave (`--cutoff-wave n`). The audit writer replaces all rows of a table and batch date, so under one name it would delete the results of wave 1 | A failed `ERROR` check fails the manual job; `dq_gold_gate` ignores it |
+| Gold | all four HR marts and `gold_client_engagement` | `row_count` | `INFO` | Rows written | Log only |
 | Gold | `gold_client_engagement` | `expected_schema`, `input_not_empty`, `not_null_client_id`, `not_null_client_tier`, `not_null_event_type`, `not_null_event_date`, `not_null_event_count`, `unique_grain`, `event_reconciliation` | `ERROR` | Columns and types as documented; `silver_crm_events` has rows; grain keys and `event_count` non-null; one row per grain; `SUM(event_count)` = `silver_crm_events` rows | Fail task before Gold is written |
 | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> | <!-- TODO --> |
 
@@ -375,4 +375,34 @@ batch (§4.3 wording); tables with duplicates also report them separately as `du
 
 ## 7. Orchestration & Reporting Layer Design
 
-<!-- TODO: Summarize your Airflow DAG schedule, task dependencies, retry/timeout policies, Gold mart refresh pattern, and how DuckDB reads Delta tables in Streamlit. -->
+### 7.1 Airflow DAG `medallion_daily_pipeline` (owner: Hnin)
+
+```text
+sense_landing_files
+  → bronze_ingest     clients · reference · hr · finance · crm_surveys
+  → dq_bronze_gate
+  → silver_transform  clients → projects, crm_events
+                      projects + employees_scd2 → timesheets
+                      projects + fx_rates → invoices_expenses
+                      employees_scd2 → surveys
+  → dq_silver_gate
+  → gold_marts        project_profitability · department_finance · client_engagement · hr_enps_analytics ·
+                      employee_churn_features · hr_attrition · survey_comments
+  → dq_gold_gate → refresh_reporting_layer
+```
+
+| Topic | Choice |
+| :--- | :--- |
+| Schedule | `@daily`, `catchup=False`. Every job gets the logical date `{{ ds }}` as `--batch-date`. The data is historical, so the DAG stays paused and dates are run with `airflow dags backfill` (runbook §4) |
+| Landing check | Waits up to 10 minutes (checks every 60 s, without keeping a worker slot) for the full-load files and that date's daily files. `fx_rates` on weekdays only; surveys are never waited for because they only come on wave days |
+| Concurrency | One DAG run and one task at a time. `silver_employees_scd2` and the Gold marts are rebuilt from all dates, all Silver and Gold jobs write to `dq_audit_results`, and Delta on a shared local folder has no protection against two writers. Spark still works in parallel inside each job. The graph is parallel too: with object storage and a lock provider, raise `max_active_tasks` and limit each job with `--conf spark.cores.max=1 --conf spark.executor.memory=512m`, so that the first job does not take all cores. With one job at a time these limits would only make it slower |
+| Retries | 1 retry after 2 minutes (a failed check fails again on the same data; landing check: none), 30-minute timeout per task, and a failure callback that logs DAG, task, date, run and error. A job replaces its own date or rebuilds its whole table, so a retry never duplicates rows |
+| Gates | Bronze: `dq_bronze_gate.py` runs the checks itself. Silver and Gold: the jobs check their own output and fail on an `ERROR` before publishing (`silver_clients`: since PR #14); `dq_layer_gate.py` then reads `dq_audit_results` for the date and stops the run if an expected table has no results from this run, a required check is missing, `silver_clients` or `silver_projects` is empty, or any `ERROR` check failed (except in manual churn runs for later waves). `WARN` never stops the run |
+| Failed date | `airflow dags backfill` stops after a failed date (with one run at a time; unless `--continue-on-failures`). In addition `dq_silver_gate` has `depends_on_past`: a date's Gold only runs once the previous Airflow run passed its Silver gate, because Gold is rebuilt from all of Silver and a missing date would fail no check. It does not see dates loaded outside Airflow, and after a failed re-run of an old date the next new date only checks the date before it (runbook §4) |
+| Before the first wave | Jan 1–8 has no survey table, so the gates do not expect the survey tables and HR marts on those days, also when one is re-run later. `gold_employee_churn_features` needs wave 1, so run the holdout on top of the 200 days, not in an empty lakehouse |
+| New Gold mart | Wire its task and add the table to `EXPECTED_TABLES` in `spark_jobs/common/dq_layer_gate.py` |
+
+### 7.2 Reporting
+
+<!-- TODO: Gold mart refresh pattern and how DuckDB reads Delta tables in Streamlit. -->
+`refresh_reporting_layer` does nothing: the dashboard reads the live Delta tables, so there is no copy to refresh.

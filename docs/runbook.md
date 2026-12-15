@@ -13,7 +13,11 @@
    ```bash
    cp .env.example .env
    ```
-   *(On Linux/macOS, update `AIRFLOW_UID` in `.env` with `id -u` so container logs/outputs match your host user.)*
+   Keep `AIRFLOW_UID=185`. That is the user of the Spark containers: the Airflow task creates the table folders and
+   the Spark worker writes into them, so both need the same user. A `.env` made before this change still has `50000`:
+   change it, empty `./logs` (its folders belong to the old user), then `docker compose up -d`.
+   On native Linux, also give that user the output folders once: `sudo chown -R 185:0 logs lakehouse`. Afterwards
+   your own user needs `sudo` to change or delete files there.
 
 2. Build and start the local stack:
    ```bash
@@ -87,39 +91,70 @@ docker compose exec spark-master spark-submit \
 ### Running Unit Tests
 ```bash
 docker compose run --rm spark-master pytest -v
+
+# DAG structure tests need Airflow and its database, so CI and the Spark container skip them
+docker compose up -d postgres
+docker compose run --rm --no-deps airflow-scheduler \
+  bash -c "pytest -p no:cacheprovider /opt/workspace/tests/test_dag_structure.py"
 ```
 
 ---
 
 ## 4. Daily Runs & Historical Backfills (Airflow)
 
-1. Open the Airflow UI at `http://localhost:8080` (default credentials: `admin` / `admin`).
-2. Unpause the `medallion_daily_pipeline` DAG.
-3. Trigger a single logical date or run a backfill via CLI:
+Keep `medallion_daily_pipeline` **paused** in the Airflow UI and run dates with `backfill`, which also works while
+paused. Unpausing starts a run for the latest date, which has no landing files: it waits 10 minutes and fails.
 
 ```bash
-# Trigger a single batch date
-docker compose exec airflow-scheduler airflow dags trigger medallion_daily_pipeline --logical-date 2026-01-01
+# One date, or a range (dates run one after the other)
+docker compose exec airflow-scheduler airflow dags backfill medallion_daily_pipeline \
+  --start-date 2026-01-08 --end-date 2026-01-10
 
-# TODO: Document your verified 14-day slice (`2026-01-01` to `2026-01-14`) and full 200-day backfill (`2026-01-01` to `2026-07-19`) commands below, and ensure incremental runs remain ready for the 70-day holdout (`2026-07-20` to `2026-09-27`):
-# docker compose exec airflow-scheduler airflow dags backfill ...
+# Run a finished date again
+docker compose exec airflow-scheduler airflow dags backfill medallion_daily_pipeline \
+  --start-date 2026-01-09 --end-date 2026-01-09 --reset-dagruns -y
 ```
 
-<!-- TODO: Document how long the 14-day slice and 200-day backfill took, and any concurrency/pool settings you tuned. -->
+**After a failed date:** the backfill stops there. Never use `--continue-on-failures`: Gold is rebuilt from all of
+Silver, so it would silently miss the failed date. Fix the cause, then run the backfill again from the failed date with
+`--rerun-failed-tasks` (only the failed tasks) or `--reset-dagruns -y` (the whole dates again). Without one of them the
+backfill does nothing, because the failed tasks stay failed.
+
+A date's Gold also waits until the **previous Airflow run** (by date) passed `dq_silver_gate`. That covers the next
+new date, but not every case: if a re-run of an old date fails, fix it before running new dates. Dates loaded with
+`run_backfill.py` are not Airflow runs and are not checked. List failed runs with:
+
+```bash
+docker compose exec airflow-scheduler airflow dags list-runs -d medallion_daily_pipeline --state failed
+```
+
+**Time:** 24–36 minutes per date on one laptop (2 worker cores), measured on Jan 8–10. Most of it is starting Spark
+once per task. At that speed 200 dates would take more than 4 days. <!-- TODO: full 200-day backfill: method,
+commands and time (not run yet). -->
+
+**Churn features for wave 2:** the DAG builds wave 1. For wave 2 run `build_employee_churn_features.py` by hand
+(section 3) with `--cutoff-wave 2` and the last loaded date as `--batch-date`. Wait until 2026-05-28 is loaded: before
+that, the label is still NULL for everyone who has not left. Its checks are stored as
+`gold_employee_churn_features_wave_2`. If one fails, the job stops, but the DAG's Gold gate ignores it: fix the cause and run the job again by hand with the same `--batch-date`.
+
+**Holdout (`2026-07-20` to `2026-09-27`):** same command with those dates, on top of the 200 days. If the Airflow
+database still has older test runs, check `list-runs` first: when the latest one did not succeed, the first holdout
+date waits for it forever. Then add `--ignore-first-depends-on-past` (`-I`) to the first holdout backfill. In an empty
+lakehouse wave 1 is missing and no churn features are built.
 
 ---
 
 ## 5. Idempotency Verification Procedure
 
-<!-- TODO: Run the same `batch_date` twice (e.g., `2026-01-05`) across Bronze, Silver, Quarantine, Gold, and `dq_audit_results`, and document the verification commands and observed row counts proving zero duplicates. -->
+1. Run a few dates, then note the row count and the content of every table.
+2. Run one of the earlier dates again with `--reset-dagruns -y`.
+3. Compare. Row counts must be equal. Only these differences are expected:
+   - technical columns (`_ingested_at`, `_silver_updated_at`, `run_id`, `checked_at`) and the random `comment_id`;
+   - `_batch_date` in the full-load tables (`clients`, `projects`, `survey_questions`): the date of the last run;
+   - `total_count` of audit checks on tables built from all dates (SCD2, Gold): they now also count the later dates.
 
-```bash
-# Example verification command template:
-# 1. Run pipeline for 2026-01-05
-# 2. Record row counts across bronze/*, silver/*, silver_quarantine/*, gold/*, dq/dq_audit_results
-# 3. Re-run pipeline for 2026-01-05
-# 4. Assert exact count equality
-```
+Result for Jan 9 (2026-12-13): all 36 tables have the same row counts and no other difference. Details:
+`docs/qa_verification.md` §6.2.
 
 ---
 
@@ -159,4 +194,11 @@ docker compose exec airflow-scheduler airflow dags trigger medallion_daily_pipel
   This only removes Bronze. Afterwards re-run the Silver/Gold tasks for that date (and later dates for
   full-recompute tables such as `silver_employees_scd2`) so downstream tables, quarantine and `dq_audit_results`
   stop reflecting the withdrawn data.
+- **Airflow task fails with `FileNotFoundException … .snappy.parquet` or "Permission denied":** Airflow and the Spark
+  worker run as different users. Set `AIRFLOW_UID=185` in `.env` (section 1).
+- **`sense_landing_files` fails after 10 minutes:** a mandatory landing file is missing; the task log names it.
+  Weekend `fx_rates` and `employee_surveys` are not waited for.
+- **`dq_silver_gate` / `dq_gold_gate` fails:** the last line of the task log names the table and check. "only results of
+  another run" means that the job did not run in this DAG run: clear its task and everything after it.
+  A failed `ERROR` result of a manual run for that date also blocks the gate until the job is re-run.
 - <!-- TODO: Add any project-specific issues and fixes you encountered (e.g., weekend `fx_rates` sensor handling, Spark memory tuning, DuckDB Delta lock/refresh notes). -->
