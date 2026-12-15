@@ -22,7 +22,7 @@ VALID_EXPENSE_CATEGORIES = (
     "Office & Events",
     "Subcontractors",
 )
-MAX_DUPLICATE_RATE = 0.15  # expenses have 6-10.5% duplicates a day by design
+MAX_DUPLICATE_RATE = 0.15  # expenses have 4.0-14.9% duplicates a day by design
 NULL_MARKER = "\u0000NULL"
 ISO_DATE = r"^\d{4}-\d{2}-\d{2}$"
 EU_DATE = r"^\d{2}\.\d{2}\.\d{4}$"
