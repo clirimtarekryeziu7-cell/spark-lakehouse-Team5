@@ -358,7 +358,10 @@ def run(
             ),
             check_expected_schema(gold, GOLD_EMPLOYEE_CHURN_FEATURES_SCHEMA, **common),
             check_not_null(gold, "emp_id", **common),
-            check_unique_key(gold, ["emp_id", "snapshot_wave"], **common),
+            # The key of the table it is written to: one row per employee and snapshot.
+            check_unique_key(
+                gold, ["emp_id", "cutoff_date" if cutoff_date else "snapshot_wave"], **common
+            ),
             check_rate(
                 abs(rows - active),
                 active,
@@ -437,6 +440,7 @@ if __name__ == "__main__":
             args.cutoff_date,
             args.label_days,
         )
-        print(f"{TABLE_NAME} batch_date={args.batch_date}: {counts}")
+        table = EVAL_TABLE_NAME if args.cutoff_date else TABLE_NAME
+        print(f"{table} batch_date={args.batch_date}: {counts}")
     finally:
         spark.stop()

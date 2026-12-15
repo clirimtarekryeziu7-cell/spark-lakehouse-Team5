@@ -457,12 +457,17 @@ repeated-survey rule is only covered by tests.
 `docs/architecture.md` §2.3. Training: wave 1, 1,200 employees, 40 leavers (labels until 2026-04-16). Test: snapshot with
 cut-off 2026-04-21, 1,157 employees, 70 leavers (labels until 2026-07-19). Fixed settings, no tuning, scikit-learn 1.9.1.
 
-| Model | Test ROC-AUC (95% interval) | Average precision | Leavers among the 10% highest scores |
-| :--- | :---: | :---: | :---: |
-| Logistic regression | 0.84 (0.79–0.88) | 0.31 | 44% |
-| Random forest | 0.82 (0.77–0.86) | 0.27 | 43% |
-| Gradient boosting | 0.82 (0.77–0.86) | 0.25 | 40% |
-| Isolation Forest (no labels, comparison) | 0.64 (0.57–0.71) | 0.13 | 27% |
+| Model | Test ROC-AUC (95% interval) | Average precision | Share of all leavers in the top 10% of scores | Leaver rate in the top 10% (115 people) |
+| :--- | :---: | :---: | :---: | :---: |
+| Logistic regression | 0.84 (0.79–0.88) | 0.31 | 44% (31 of 70) | 27% |
+| Random forest | 0.82 (0.77–0.86) | 0.27 | 43% (30 of 70) | 26% |
+| Gradient boosting | 0.82 (0.77–0.86) | 0.25 | 40% (28 of 70) | 24% |
+| Isolation Forest (no labels, comparison) | 0.64 (0.57–0.71) | 0.13 | 27% (19 of 70) | 17% |
+
+The leaver rate of all test employees is 6.1% (70 of 1,157), so the top 10% of logistic regression has about 4.5 times
+as many leavers as average. The test snapshot passed all its `ERROR` checks, incl. `no_feature_leakage` = 0 of 1,157 rows
+and `population_reconciliation` (audit name `gold_employee_churn_features_wave_2_cutoff_2026-04-21`; built before its
+uniqueness check was renamed to the table key `(emp_id, cutoff_date)`).
 
 - The intervals of the three supervised models overlap, so none is clearly better. With 40 training leavers the
   non-linear models gain nothing over the linear one. Isolation Forest is far lower: leavers are only a little unusual,
