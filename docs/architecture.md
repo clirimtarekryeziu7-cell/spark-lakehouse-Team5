@@ -393,7 +393,7 @@ sense_landing_files
 
 | Topic | Choice |
 | :--- | :--- |
-| Schedule | `@daily`, `catchup=False`. Every job gets the logical date `{{ ds }}` as `--batch-date`. The data is historical, so the DAG stays paused and dates are run with `airflow dags backfill` (runbook §4) |
+| Schedule | `@daily`, `catchup=False`. Every job gets the logical date `{{ ds }}` as `--batch-date`. The data is historical, so the DAG stays paused and dates are run with `airflow dags backfill`, long ranges with `run_backfill.py` (runbook §4) |
 | Landing check | Waits up to 10 minutes (checks every 60 s, without keeping a worker slot) for the full-load files and that date's daily files. `fx_rates` on weekdays only; surveys are never waited for because they only come on wave days |
 | Concurrency | One DAG run and one task at a time. `silver_employees_scd2` and the Gold marts are rebuilt from all dates, all Silver and Gold jobs write to `dq_audit_results`, and Delta on a shared local folder has no protection against two writers. Spark still works in parallel inside each job. The graph is parallel too: with object storage and a lock provider, raise `max_active_tasks` and limit each job with `--conf spark.cores.max=1 --conf spark.executor.memory=512m`, so that the first job does not take all cores. With one job at a time these limits would only make it slower |
 | Retries | 1 retry after 2 minutes (a failed check fails again on the same data; landing check: none), 30-minute timeout per task, and a failure callback that logs DAG, task, date, run and error. A job replaces its own date or rebuilds its whole table, so a retry never duplicates rows |

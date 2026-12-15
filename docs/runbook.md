@@ -129,8 +129,25 @@ docker compose exec airflow-scheduler airflow dags list-runs -d medallion_daily_
 ```
 
 **Time:** 24–36 minutes per date on one laptop (2 worker cores), measured on Jan 8–10. Most of it is starting Spark
-once per task. At that speed 200 dates would take more than 4 days. <!-- TODO: full 200-day backfill: method,
-commands and time (not run yet). -->
+once per task. At that speed 200 dates would take more than 4 days, so use the runner below for long ranges.
+
+### Many dates: `run_backfill.py`
+Same jobs, order and DQ gates as the DAG, but one Spark session for all dates. Gold is built once, after the last date
+of a call, because it is rebuilt from all of Silver anyway. Airflow stays the normal way to run the pipeline.
+
+```powershell
+docker compose run --rm --no-deps -e SPARK_MASTER_URL="local[8]" spark-master python3 /opt/workspace/spark_jobs/run_backfill.py --start-date 2026-01-01 --end-date 2026-07-19 --driver-memory 6g --lakehouse-root /opt/workspace/lakehouse/full200
+```
+
+- Start with an empty lakehouse folder (`lakehouse/full200` here) and let nothing else write to it.
+- After a stop or crash, run the same command again: finished dates are skipped, the interrupted date starts again.
+- `--max-days 20` ends the call after 20 dates. Progress is in `_backfill/done.csv`, seconds per job in `timings.csv`.
+- If a job or gate fails, the run stops with the error. Fix the cause and run the same command again.
+- **Time:** 3–6 minutes per date on a 4-core laptop (Jan 1–12); one date in its own call took 9 minutes, 2 of them for Gold. All 200 dates took **2 hours** on a MacBook Air M4
+  (`local[8]`, `--driver-memory 6g`): 36 s per date, the last one 81 s with Gold. No job took longer than 10 s.
+- **Check the result:** `uv run python scripts/check_sanity_counts.py lakehouse/full200 --days 200` compares it with
+  `docs/SANITY_CHECKS.md` in a few seconds (`--days 14` for the first 14 dates). It only reads. It exits with 1 if a
+  check fails or a table is missing (`--allow-skip` accepts missing tables).
 
 **Churn features for wave 2:** the DAG builds wave 1. For wave 2 run `build_employee_churn_features.py` by hand
 (section 3) with `--cutoff-wave 2` and the last loaded date as `--batch-date`. Wait until 2026-05-28 is loaded: before
