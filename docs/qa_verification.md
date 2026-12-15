@@ -13,11 +13,11 @@
 | Bronze | Ingest all 10 datasets, metadata cols, idempotent | Hnin | Done — verified on 14-day slice |
 | HR | `silver_employees_scd2`, `silver_timesheets` (+ quarantine) | Hnin | Done — verified on 14-day slice and 200 days (§7) |
 | eNPS | `silver_survey_responses`, `silver_survey_answers` (+ quarantine) | Hnin | Done — verified on the 14-day slice and all 16 survey days (§3) |
-| Finance | `silver_fx_rates_daily`, `silver_invoices`, `silver_expenses` (+ quarantine), `gold_department_finance` | Cli | Silver done — 14-day slice matches SANITY_CHECKS; Gold verified on 14-day slice in Docker (§4.3) |
+| Finance | `silver_fx_rates_daily`, `silver_invoices`, `silver_expenses` (+ quarantine), `gold_department_finance` | Cli | Silver done — 14-day slice matches SANITY_CHECKS; Gold verified on 14-day slice in Docker (§4.3); 200 days: all gates passed (§7) |
 | CRM | `silver_clients`, `silver_projects`, `silver_crm_events` + skew evidence | Li | Done — verified on 14-day slice and 200 days |
 | Gold | `gold_hr_enps_analytics`, `gold_employee_churn_features` (+ `gold_hr_attrition`, `gold_survey_comments`) | Hnin | Done — verified on 14-day slice; attrition and churn labels checked on 200 days (§7) |
-| Gold | `gold_project_profitability` (+ `_summary`) | Cli | Done — verified on 14-day slice in Docker (§4.3); 200-day run pending |
-| Gold | `gold_department_finance` | Cli | Done — incl. headcount & utilization, verified on 14-day slice in Docker (§4.3); 200-day run pending |
+| Gold | `gold_project_profitability` (+ `_summary`) | Cli | Done — verified on 14-day slice in Docker (§4.3); 200 days: all gates passed, 395 of 800 projects over budget (§7) |
+| Gold | `gold_department_finance` | Cli | Done — incl. headcount & utilization, verified on 14-day slice in Docker (§4.3); 200 days: all gates passed, expenses Gold = Silver (§7) |
 | Gold | `gold_client_engagement` | Li | Done — verified on 14-day slice and 200 days (§6.3) |
 | DQ | DQ gate tasks (`dq_bronze_gate`, `dq_silver_gate`, `dq_gold_gate`) wiring | Hnin | Done — §6.2 |
 | Orchestration | DAG wiring, backfill idempotency | Hnin | All jobs wired; verified on Jan 8–10, before `gold_project_profitability` and `gold_client_engagement` were added (§6.2); backfill runner checked on Jan 1–12 (§6.4); 200 days with the runner, all gates passed (§6.4, §7); not yet run through Airflow on a late date (planned) |
@@ -253,8 +253,8 @@ on Jan 16, outside the 14-day slice); Wave 2 has 3 × `-1` and 3 × `11`.
 Measured 2026-12-12 on the real 14-day landing slice (`2026-01-01` – `2026-01-14`) by running the job
 logic (`split_fx_batch` / `build_fx_rates_daily`, `build_expenses`, `build_invoices`,
 `build_department_finance`) day by day in local PySpark, with `projects.csv` standing in for
-`silver_projects` (CRM reports 800 / 0 quarantined for it). Not yet re-run through `spark-submit` on
-the Docker cluster.
+`silver_projects` (CRM reports 800 / 0 quarantined for it). The Docker runs with `spark-submit` follow in §4.2
+and §4.3.
 
 | Check | Expected (SANITY_CHECKS) | Result |
 | :--- | ---: | :---: |
@@ -303,8 +303,8 @@ then `build_department_finance`.
 | Finance rows in `dq_audit_results` (9 FX, 9 expenses, 11 invoices checks a day; 8 Gold, before the HR checks were added) | 414 | 414 ✅ |
 | Audit status | no FAIL | no FAIL. WARN: `orphan_project_id` on 13 days (1 day had no orphan), and `quarantine_ratio` for `silver_expenses` on 10 of 14 days now that duplicates count in it (a1cca58; counted from the landing files, the run above predates that change) ✅ |
 
-Not yet run: the Airflow DAG end to end (the CRM `transform_projects` task still has to be wired
-before `transform_invoices_expenses`), and the 200-day backfill on Delta.
+Later: all Finance jobs are wired in the DAG, after `transform_projects` (§6.2), and the 200 days ran with all gates
+passed (§6.4, §7).
 
 ### 4.3 Finance Gold on real data (14-day slice, Docker, measured 2026-12-13)
 
@@ -426,7 +426,7 @@ Method, before/after metrics, limits and Spark UI screenshots: [`architecture.md
 ### 5.5 Notes
 - The new `silver_crm_events` schema differs from an earlier local prototype; an existing table with the old schema has
   to be removed or moved aside before the first run.
-- `silver_projects` is now available; consumers that read `bronze/projects` can switch to it.
+- Every job that needs projects reads `silver_projects`; only `transform_projects.py` reads `bronze/projects`.
 - Not covered here: `gold_client_engagement` (§6.3) and DAG wiring (§6.2). The CRM dashboard view is
   `reporting/views/crm.py`, tested by `tests/test_reporting_crm.py`.
 
