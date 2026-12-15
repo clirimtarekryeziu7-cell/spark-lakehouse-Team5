@@ -60,13 +60,12 @@ def _spark_job(task_id: str, script: str, *args: str, pass_run_id: bool = True, 
 DEFAULT_ARGS = {
     "owner": "data-engineering",
     "depends_on_past": False,
-    "retries": 2,
+    # A failed check fails again on the same data; one retry is only for Spark or network hiccups.
+    "retries": 1,
     "retry_delay": timedelta(minutes=2),
     "execution_timeout": timedelta(minutes=30),
     "on_failure_callback": _on_task_failure,
 }
-# A failed check fails again on the same data; one retry is only for Spark or network hiccups.
-GATE_ARGS = {"retries": 1}
 
 
 with DAG(
@@ -95,7 +94,7 @@ with DAG(
         for name in ("clients", "reference", "hr", "finance", "crm_surveys"):
             _spark_job(f"ingest_{name}", f"bronze/ingest_{name}.py", pass_run_id=False)
 
-    dq_bronze_gate = _spark_job("dq_bronze_gate", "bronze/dq_bronze_gate.py", **GATE_ARGS)
+    dq_bronze_gate = _spark_job("dq_bronze_gate", "bronze/dq_bronze_gate.py")
 
     with TaskGroup(group_id="silver_transform") as silver_transform:
         # Dimensions & FX rates
@@ -122,7 +121,12 @@ with DAG(
         transform_fx_rates >> transform_invoices_expenses
 
     dq_silver_gate = _spark_job(
-        "dq_silver_gate", "common/dq_layer_gate.py", "--layer silver", **GATE_ARGS
+        "dq_silver_gate",
+        "common/dq_layer_gate.py",
+        "--layer silver",
+        # Gold is rebuilt from all of Silver: if an earlier date failed, its rows would be missing
+        # without any check failing. So a date's Gold waits until the previous date passed here.
+        depends_on_past=True,
     )
 
     with TaskGroup(group_id="gold_marts") as gold_marts:
@@ -140,9 +144,7 @@ with DAG(
         ):
             _spark_job(f"gold_{name}", f"gold/build_{name}.py")
 
-    dq_gold_gate = _spark_job(
-        "dq_gold_gate", "common/dq_layer_gate.py", "--layer gold", **GATE_ARGS
-    )
+    dq_gold_gate = _spark_job("dq_gold_gate", "common/dq_layer_gate.py", "--layer gold")
 
     # Nothing to refresh: the dashboard reads the live Delta tables through DuckDB. This task marks
     # the point from which the new data is checked and visible.

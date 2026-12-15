@@ -16,7 +16,8 @@
    Keep `AIRFLOW_UID=185`. That is the user of the Spark containers: the Airflow task creates the table folders and
    the Spark worker writes into them, so both need the same user. A `.env` made before this change still has `50000`:
    change it, empty `./logs` (its folders belong to the old user), then `docker compose up -d`.
-   On native Linux, also give that user the output folders once: `sudo chown -R 185:0 logs lakehouse`.
+   On native Linux, also give that user the output folders once: `sudo chown -R 185:0 logs lakehouse`. Afterwards
+   your own user needs `sudo` to change or delete files there.
 
 2. Build and start the local stack:
    ```bash
@@ -114,6 +115,19 @@ docker compose exec airflow-scheduler airflow dags backfill medallion_daily_pipe
   --start-date 2026-01-09 --end-date 2026-01-09 --reset-dagruns -y
 ```
 
+**After a failed date:** the backfill stops there. Never use `--continue-on-failures`: Gold is rebuilt from all of
+Silver, so it would silently miss the failed date. Fix the cause, then run the backfill again from the failed date with
+`--rerun-failed-tasks` (only the failed tasks) or `--reset-dagruns -y` (the whole dates again). Without one of them the
+backfill does nothing, because the failed tasks stay failed.
+
+A date's Gold also waits until the **previous Airflow run** (by date) passed `dq_silver_gate`. That covers the next
+new date, but not every case: if a re-run of an old date fails, fix it before running new dates. Dates loaded with
+`run_backfill.py` are not Airflow runs and are not checked. List failed runs with:
+
+```bash
+docker compose exec airflow-scheduler airflow dags list-runs -d medallion_daily_pipeline --state failed
+```
+
 **Time:** 24–36 minutes per date on one laptop (2 worker cores), measured on Jan 8–10. Most of it is starting Spark
 once per task. At that speed 200 dates would take more than 4 days. <!-- TODO: full 200-day backfill: method,
 commands and time (not run yet). -->
@@ -123,7 +137,9 @@ commands and time (not run yet). -->
 that, the label is still NULL for everyone who has not left. Its checks are stored as
 `gold_employee_churn_features_wave_2`. If one fails, the job stops, but the DAG's Gold gate ignores it: fix the cause and run the job again by hand with the same `--batch-date`.
 
-**Holdout (`2026-07-20` to `2026-09-27`):** same command with those dates, on top of the 200 days. In an empty
+**Holdout (`2026-07-20` to `2026-09-27`):** same command with those dates, on top of the 200 days. If the Airflow
+database still has older test runs, check `list-runs` first: when the latest one did not succeed, the first holdout
+date waits for it forever. Then add `--ignore-first-depends-on-past` (`-I`) to the first holdout backfill. In an empty
 lakehouse wave 1 is missing and no churn features are built.
 
 ---

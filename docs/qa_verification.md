@@ -472,11 +472,12 @@ own Airflow database. Design: `docs/architecture.md` §7.1.
 | `gold_client_engagement` (added 2026-12-14 after PR #17) | The job and both gates run for Jan 3 with the DAG's arguments on 3 days of data, outside Airflow: the Gold gate stops while `gold_client_engagement` has no results from this run and passes with all 4 tables. The Silver gate also passes with the new `silver_clients` checks (PR #18) |
 | A failed task blocks the rest | In a first attempt all Bronze jobs failed (next row): 2 retries each, everything after them `upstream_failed`, nothing further ran |
 | Airflow and Spark user | Airflow ran as 50000 and the worker as 185, so no job could write. Now both are 185. Start on an empty database checked: admin user is created (with the old `airflow-init` it was not, while init still exited 0) |
-| Tests | `test_dag_landing.py` (3), `test_dq_layer_gate.py` (10), `test_dag_structure.py` (9, needs the Airflow image, skipped in CI) |
+| Tests | `test_dag_landing.py` (3), `test_dq_layer_gate.py` (10), `test_dag_structure.py` (10, needs the Airflow image, skipped in CI) |
 | QA review | `lakehouse-qa-reviewer`: 1 blocker (`airflow-init`, above) and gate gaps fixed: partial re-run of Jan 1–8, empty `silver_clients` / `silver_projects`, churn features without wave 1 |
 
 Not covered: `gold_project_profitability` and `gold_client_engagement` in a real Airflow run, native Linux, and a gate stopping a real Airflow
-run on bad data (only tested in pytest). The run was made before PR #14 (clients are checked before they are written,
+run on bad data (only tested in pytest); `depends_on_past` on `dq_silver_gate` (added after the review of PR #16, only
+checked in Airflow's code and `test_dag_structure.py`). The run was made before PR #14 (clients are checked before they are written,
 `expected_schema` for the CRM tables), the PR #13 review fixes (same HR Gold rows on the 14 days, 16 more audit rows) and PR #18 (`silver_clients`: duplicates go to
 quarantine, 3 more audit rows).
 
