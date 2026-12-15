@@ -44,6 +44,7 @@ spark-lakehouse-Team5/
 ├── dq/
 │   ├── framework.py              # `DQCheckResult`, `dq_audit_results` Delta writer, gate runner
 │   └── checks.py                 # Reusable checks (keys, schema, rates, partitions)
+├── ml/                           # Bonus: churn models and exploration on the Gold feature table
 ├── reporting/
 │   ├── db.py                     # DuckDB `delta_scan` helper
 │   ├── app.py                    # Streamlit page frame; loads one module per tab

@@ -2,8 +2,7 @@
 
 > Evidence log, not a rulebook. DQ rules live in [`architecture.md` §6](./architecture.md), procedures in
 > [`runbook.md`](./runbook.md), expected counts in [`SANITY_CHECKS.md`](./SANITY_CHECKS.md).
-> Each domain owner fills their own section. Before opening a PR, run the `lakehouse-qa-reviewer`
-> subagent on the branch and update your section.
+> Each domain owner fills their own section.
 
 ---
 
@@ -23,11 +22,11 @@
 | DQ | DQ gate tasks (`dq_bronze_gate`, `dq_silver_gate`, `dq_gold_gate`) wiring | Hnin | Done — §6.2 |
 | Orchestration | DAG wiring, backfill idempotency | Hnin | All jobs wired; verified on Jan 8–10, before `gold_project_profitability` and `gold_client_engagement` were added (§6.2); backfill runner checked on Jan 1–12 (§6.4); 200 days with the runner, all gates passed (§6.4, §7); not yet run through Airflow on a late date (planned) |
 | Reporting | View 2 (HR, Attrition & eNPS) | Hnin | Done — checked on the 14-day slice and 200 days (§7) |
-| Reporting | View 4 (Pipeline & Data Quality) | Hnin | Done — checked on the 14-day audit table |
+| Reporting | View 4 (Pipeline & Data Quality) | Hnin | Done — checked on the 14-day audit table; loads on the 200 days (§7) |
 | Reporting | View 1 (Finance & Project Profitability) | Cli | Built; smoke-tested (`tests/test_reporting_finance.py`) and checked on the 14-day real data |
 | Reporting | View 3 (CRM Client Engagement) | Li | Done — tested (`tests/test_reporting_crm.py`) and checked on the 14-day data |
 | Docs | `architecture.md` §1 diagram, §2, §6 & §7, README | Hnin | Written; all template TODOs filled |
-| Bonus | Churn model (ROC-AUC + feature importance) | Hnin | Not started |
+| Bonus | Churn model (ROC-AUC + feature importance) | Hnin | Done — test ROC-AUC 0.82–0.84 for the three supervised models on a later period of the 200 days (intervals overlap, §6.1) |
 
 ---
 
@@ -454,8 +453,33 @@ survey date equals its batch date here. The only difference is 4 comment scores 
 No employee answers twice in a wave and no `survey_id` is in two files in the 200 days (DuckDB on the landing files), so the
 repeated-survey rule is only covered by tests.
 
-Open: how churn is evaluated on the holdout, which has no surveys (`docs/architecture.md` §2.3). The real attrition and churn labels can only be checked on the 200-day backfill (113 departures, wave 2; about 40
-wave-1 employees with `churned_within_quarter = 1`, counted from the landing files).
+**Churn model (bonus), 2026-12-15**, on the 200-day Gold tables (`lakehouse/full200`, §7), design in
+`docs/architecture.md` §2.3. Training: wave 1, 1,200 employees, 40 leavers (labels until 2026-04-16). Test: snapshot with
+cut-off 2026-04-21, 1,157 employees, 70 leavers (labels until 2026-07-19). Fixed settings, no tuning, scikit-learn 1.9.1.
+
+| Model | Test ROC-AUC (95% interval) | Average precision | Leavers among the 10% highest scores |
+| :--- | :---: | :---: | :---: |
+| Logistic regression | 0.84 (0.79–0.88) | 0.31 | 44% |
+| Random forest | 0.82 (0.77–0.86) | 0.27 | 43% |
+| Gradient boosting | 0.82 (0.77–0.86) | 0.25 | 40% |
+| Isolation Forest (no labels, comparison) | 0.64 (0.57–0.71) | 0.13 | 27% |
+
+- The intervals of the three supervised models overlap, so none is clearly better. With 40 training leavers the
+  non-linear models gain nothing over the linear one. Isolation Forest is far lower: leavers are only a little unusual,
+  so the labels matter.
+- Top features (ROC-AUC drop when shuffled): `compa_ratio` (pay below colleagues) and `months_since_promotion` are
+  the top two in all three supervised models, `enps_score` is in the top 4, work mode and distance in the top 7. Logistic regression signs:
+  lower pay, a longer wait for a promotion, a lower eNPS and a longer commute go with leaving.
+- Exploration of the training snapshot only (`ml/explore_churn_features.py`): 3.3% leave (35 of 40 voluntary), 17.5%
+  did not answer wave 1. Leavers vs stayers: eNPS 2.4 vs 4.7, `compa_ratio` 0.90 vs 1.00, 42 vs 24 months since the
+  last promotion. Onsite workers leave more often (6.3%) than hybrid and remote ones (2.2%, 2.4%). Strongly related:
+  `months_since_promotion` and Q05 (r = −0.82), `compa_ratio` and Q03 (r = 0.77).
+- An earlier version chose a model by random cross-validation on the training data (it chose logistic regression).
+  That was removed: churn models are compared out-of-time only. The test scores did not depend on it and stay the same.
+- Tests: `tests/test_churn_model.py`, 10 passed on made-up data, incl. "flipping the test labels mirrors every test
+  ROC-AUC" (no model sees the test labels) and "Isolation Forest ignores the training labels".
+
+Not covered: the holdout (the teacher's 70 days, runbook §8).
 
 ### 6.2 Airflow DAG & DQ gates (Hnin)
 
@@ -469,7 +493,7 @@ own Airflow database. Design: `docs/architecture.md` §7.1.
 | Silver gate for Jan 8 after surveys exist | Passed: 8 tables expected, survey tables not among them |
 | `gold_project_profitability` (added 2026-12-14 after PR #11) | Both Finance Gold jobs and the Gold gate run for Jan 5 with the DAG's arguments on 14 days of data, outside Airflow: the gate stops while `gold_department_finance` has no results from this run, and passes with all 3 tables (37 checks, 1 WARN) |
 | `gold_client_engagement` (added 2026-12-14 after PR #17) | The job and both gates run for Jan 3 with the DAG's arguments on 3 days of data, outside Airflow: the Gold gate stops while `gold_client_engagement` has no results from this run and passes with all 4 tables. The Silver gate also passes with the new `silver_clients` checks (PR #18) |
-| A failed task blocks the rest | In a first attempt all Bronze jobs failed (next row): 2 retries each, everything after them `upstream_failed`, nothing further ran |
+| A failed task blocks the rest | In a first attempt all Bronze jobs failed (next row): 2 retries each (retries was 2 then, now 1), everything after them `upstream_failed`, nothing further ran |
 | Airflow and Spark user | Airflow ran as 50000 and the worker as 185, so no job could write. Now both are 185. Start on an empty database checked: admin user is created (with the old `airflow-init` it was not, while init still exited 0) |
 | Tests | `test_dag_landing.py` (3), `test_dq_layer_gate.py` (10), `test_dag_structure.py` (10, needs the Airflow image, skipped in CI) |
 | QA review | `lakehouse-qa-reviewer`: 1 blocker (`airflow-init`, above) and gate gaps fixed: partial re-run of Jan 1–8, empty `silver_clients` / `silver_projects`, churn features without wave 1 |
@@ -488,8 +512,8 @@ quarantine, 3 more audit rows).
 | Company tiles | eNPS −66.0, 742 respondents, headcount 1,200; the same as `gold_hr_enps_analytics` above |
 | eNPS by department | Engineering −71.1, Finance −67.2, Data −66.4, Consulting −65.5, Sales −59.0, Operations −57.1 |
 | Recomputed with plain SQL | Group eNPS, respondents, driver averages and headcounts for every department × work mode selection, plus the comment counts: 1,232 values, 0 different (before the PR #15 review, so including the seniority groups that filters no longer offer) |
-| Small groups | No group has to be hidden on the 14 days. Smallest ones the page offers: seniority 32 respondents, department × work mode 14 respondents and 24 employees, department × compa-ratio 18 employees. To check again after the 200-day run |
-| Attrition | 0 leavers, shown as "not final yet" because the 90 days end on 2026-04-08. The charts and the change since the previous wave were only checked with made-up data; real numbers need the 200-day run |
+| Small groups | No group has to be hidden on the 14 days. Smallest ones the page offers: seniority 32 respondents, department × work mode 14 respondents and 24 employees, department × compa-ratio 18 employees. 200 days: see §7 |
+| Attrition | 0 leavers, shown as "not final yet" because the 90 days end on 2026-04-08. The charts and the change since the previous wave were checked with made-up data; 200 days: see §7 |
 | Comments | 8,103 comments with 128 different texts (per question), so identical texts are shown once with a count |
 | Tests | `tests/test_reporting_hr_enps.py`, 16 passed: eNPS and driver averages from counts, hidden small groups, no seniority or compa-ratio groups with filters that would reveal them, comment scores with their scale, attrition rates, change since the previous wave, filters, text search, empty tables |
 | PR #15 review (Li) | Fixed: groups of fewer than 5 people could be calculated by comparing filter settings. Every result the page offers was written as an equation and solved for the small groups (14 days): before, 14 seniority groups and 3 compa-ratio groups could be calculated; now 0. The average score of a comment no longer changes with the filters, because two filtered averages gave the score of single comments. Also added: response rate, "so far" while the 90 days are open, attrition groups with headcount when nobody has left, company eNPS next to a filtered result, one scale per comment score |

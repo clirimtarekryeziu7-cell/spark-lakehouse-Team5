@@ -16,7 +16,7 @@ How to set up, run, backfill and repair the pipeline. Design and reasons: [`arch
    cp .env.example .env
    ```
    Keep `AIRFLOW_UID=185`. That is the user of the Spark containers: the Airflow task creates the table folders and
-   the Spark worker writes into them, so both need the same user. A `.env` made before this change still has `50000`:
+   the Spark worker writes into them, so both need the same user. An older `.env` may still have `50000`:
    change it, empty `./logs` (its folders belong to the old user), then `docker compose up -d`.
    On native Linux, also give that user the output folders once: `sudo chown -R 185:0 logs lakehouse`. Afterwards
    your own user needs `sudo` to change or delete files there.
@@ -229,3 +229,28 @@ Result for Jan 9 (2026-12-13): all 36 tables have the same row counts and no oth
   deleted. `run_backfill.py` writes none.
 - **The dashboard shows old code after a change on Windows:** keep the page open while you save, or restart it with
   `docker compose restart reporting`.
+
+---
+
+## 8. Churn Model (Bonus)
+
+Needs the Gold tables of the full 200 days (section 4; `lakehouse/full200` below). The daily run builds the training snapshot
+(wave 1); the test snapshot is built once by hand. Design: `docs/architecture.md` §2.3.
+
+```powershell
+# 1. Test snapshot: cut-off 2026-04-21, labels until 2026-07-19
+docker compose run --rm --no-deps -e SPARK_MASTER_URL="local[4]" spark-master python3 /opt/workspace/spark_jobs/gold/build_employee_churn_features.py --batch-date 2026-07-19 --cutoff-date 2026-04-21 --lakehouse-root /opt/workspace/lakehouse/full200
+
+# 2. Train and test the four models (on the host, no Docker, about 2 minutes)
+uv run python -m ml.train_churn_model --lakehouse-root lakehouse/full200
+
+# Optional: describe the training snapshot (totals only)
+uv run python -m ml.explore_churn_features --lakehouse-root lakehouse/full200
+```
+
+The script prints ROC-AUC and the top features and writes `metrics.csv` and `feature_importance.csv` to
+`<lakehouse>/ml/churn_model/test_cutoff=<date>/`. A new run replaces only the files of the same test date.
+The exploration writes to `<lakehouse>/ml/churn_model/eda/`.
+
+**Holdout:** after loading the 70 days, run step 1 with `--batch-date 2026-09-27 --cutoff-date 2026-07-20 --label-days 70`
+and step 2 with `--test-cutoff 2026-07-20`.
