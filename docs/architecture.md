@@ -277,7 +277,7 @@ With broadcast joins and AQE disabled, Spark runs a Sort-Merge Join that shuffle
 | **Stage Duration** | ≈2.0 s (event scan + shuffle write 1.5 s, then join 0.5 s) | ≈1.1 s (single scan + join stage) |
 | **Action Wall-Clock** (job console output) | 7.5 s | 5.2 s |
 | **Records per Task, Max vs. Median** | 310,869 vs. 39,794 (**7.8x**) | 86,626 vs. 84,321 (**1.03x**) |
-| **Max Task Duration vs. Median** | 220 ms vs. 62 ms (3.5x) | 619 ms vs. 198 ms (3.1x) |
+| **Max Task Duration vs. Median** | 220 ms vs. 62 ms (3.5x) | 606 ms vs. 193 ms (3.1x) |
 | **Max Shuffle Read Size per Task** | 14.5 MiB (median 1.9 MiB) | 0 (events are not shuffled) |
 | **Spill (Memory / Disk)** | 0 / 0 | 0 / 0 |
 
